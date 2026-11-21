@@ -94,6 +94,111 @@ function matchCompetitor(teamString: string, gameNumber: number, isHome: boolean
   );
 }
 
+function buildGamesFromEspnEvents(events: any[], espnWeek: number): Game[] {
+  const sorted = [...events].sort((a, b) => {
+    const ta = a?.date ? new Date(a.date).getTime() : 0;
+    const tb = b?.date ? new Date(b.date).getTime() : 0;
+    return ta - tb;
+  });
+
+  return sorted.map((ev, idx) => {
+    const comp = ev.competitions?.[0] || {};
+    const away = comp.competitors?.find((c: any) => c.homeAway === 'away') || {};
+    const home = comp.competitors?.find((c: any) => c.homeAway === 'home') || {};
+    const awayTeam = away.team?.displayName || away.team?.location || 'Away Team';
+    const homeTeam = home.team?.displayName || home.team?.location || 'Home Team';
+    const awayRecord =
+      away.records?.find((r: any) => r.type === 'total')?.summary ||
+      away.records?.[0]?.summary ||
+      '';
+    const homeRecord =
+      home.records?.find((r: any) => r.type === 'total')?.summary ||
+      home.records?.[0]?.summary ||
+      '';
+
+    const odds = comp.odds?.[0] || {};
+    const spread: string = odds.details || 'EVEN';
+    const overUnder: number = typeof odds.overUnder === 'number' ? odds.overUnder : 44.5;
+    let favorite = homeTeam;
+    if (spread && spread !== 'EVEN') {
+      const favAbbrev = spread.split(' ')[0]?.trim().toLowerCase();
+      const awayAbbrev = (away.team?.abbreviation || '').toLowerCase();
+      if (favAbbrev && awayAbbrev && favAbbrev === awayAbbrev) {
+        favorite = awayTeam;
+      }
+    }
+
+    const kickoffDate = ev.date ? new Date(ev.date) : new Date();
+    const day = kickoffDate.toLocaleDateString('en-US', {
+      weekday: 'short',
+      timeZone: 'America/Los_Angeles',
+    });
+    const kickoffTime = kickoffDate.toLocaleTimeString('en-US', {
+      hour: 'numeric',
+      minute: '2-digit',
+      timeZone: 'America/Los_Angeles',
+    });
+
+    const eventStatus = ev.status || {};
+    const state = eventStatus.type?.state;
+    const awayScore = away.score !== undefined ? Number(away.score) : undefined;
+    const homeScore = home.score !== undefined ? Number(home.score) : undefined;
+
+    let status: 'scheduled' | 'in_progress' | 'final' = 'scheduled';
+    let officialWinner: string | null = null;
+    let quarter: string | undefined;
+    let clock: string | undefined = eventStatus.displayClock;
+    const statusDetail: string = eventStatus.type?.detail || '';
+
+    if (state === 'post') {
+      status = 'final';
+      quarter = 'FINAL';
+      clock = '0:00';
+      if (awayScore !== undefined && homeScore !== undefined) {
+        if (awayScore > homeScore) officialWinner = awayTeam;
+        else if (homeScore > awayScore) officialWinner = homeTeam;
+        else officialWinner = 'TIE';
+      }
+    } else if (state === 'in') {
+      status = 'in_progress';
+      const period = eventStatus.period;
+      if (eventStatus.type?.name === 'STATUS_HALFTIME') quarter = 'HALF';
+      else if (period === 1) quarter = '1Q';
+      else if (period === 2) quarter = '2Q';
+      else if (period === 3) quarter = '3Q';
+      else if (period === 4) quarter = '4Q';
+      else if (period > 4) quarter = 'OT';
+    }
+
+    return {
+      gameNumber: idx + 1,
+      week: espnWeek,
+      awayTeam,
+      homeTeam,
+      awayRecord,
+      homeRecord,
+      spread,
+      favorite,
+      overUnder,
+      day,
+      kickoffTime,
+      kickoffIso: ev.date,
+      status,
+      awayScore,
+      homeScore,
+      officialWinner,
+      isTie: officialWinner === 'TIE',
+      quarter,
+      clock,
+      statusDetail,
+      isTNF: idx === 0 && day === 'Thu',
+      isMNF: idx === sorted.length - 1 || day === 'Mon',
+      isSNF: day === 'Sun' && kickoffDate.getUTCHours() >= 23,
+      lastUpdated: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+    };
+  });
+}
+
 /**
  * Fetch real-time live scores from ESPN NFL API
  */
@@ -114,6 +219,35 @@ export async function fetchLiveNFLScores(currentGames: Game[]): Promise<SyncResu
 
     if (!events.length) {
       throw new Error('No NFL events found in ESPN response');
+    }
+
+    const detectedEspnWeek = Number(data.week?.number) || currentGames[0]?.week || 11;
+    let matchedGamesCount = 0;
+    for (const game of currentGames) {
+      const hasMatch = events.some(event => {
+        const comp = event.competitions?.[0];
+        if (!comp) return false;
+        const away = comp.competitors?.find((c: any) => c.homeAway === 'away');
+        const home = comp.competitors?.find((c: any) => c.homeAway === 'home');
+        return (
+          matchCompetitor(game.awayTeam, game.gameNumber, false, away) &&
+          matchCompetitor(game.homeTeam, game.gameNumber, true, home)
+        );
+      });
+      if (hasMatch) matchedGamesCount++;
+    }
+
+    if (matchedGamesCount < Math.max(1, Math.floor(currentGames.length / 2))) {
+      const rebuiltGames = buildGamesFromEspnEvents(events, detectedEspnWeek);
+      return {
+        updatedGames: rebuiltGames,
+        liveCount: rebuiltGames.filter(g => g.status === 'in_progress').length,
+        finalCount: rebuiltGames.filter(g => g.status === 'final').length,
+        scheduledCount: rebuiltGames.filter(g => g.status === 'scheduled').length,
+        changedCount: rebuiltGames.length,
+        lastSyncTime: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+        source: 'espn_live',
+      };
     }
 
     let changedCount = 0;

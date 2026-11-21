@@ -481,6 +481,14 @@ export default function App() {
             setIsSetupWizardOpen(true);
           }
         }
+      } else if (isInitial) {
+        // Static web / standalone mode: auto-sync current live NFL week & scores directly from ESPN
+        const liveRes = await fetchLiveNFLScores(gamesRef.current);
+        if (liveRes.source === 'espn_live' && liveRes.updatedGames.length > 0) {
+          setGames(liveRes.updatedGames);
+          broadcastGames(liveRes.updatedGames);
+          setLastScoreSyncTime(liveRes.lastSyncTime);
+        }
       }
     } catch (err) {
       console.warn('[App] Global sync error:', err);
