@@ -151,7 +151,7 @@ export const LockerRoomTab: React.FC<LockerRoomTabProps> = memo(({
   const quickChips = [
     "🔥 Big Sunday win coming up!",
     "🔥 Picks are locked and loaded!",
-    "💵 $1 fine for questionable officiating!",
+    "⚾ Strike One! Questionable call from the dugout!",
     "👀 Check the Leaderboard matrix!",
     "🏈 Touchdown in the 4th quarter!"
   ];
@@ -183,9 +183,9 @@ export const LockerRoomTab: React.FC<LockerRoomTabProps> = memo(({
             <button
               onClick={onOpenFineJar}
               className="flex items-center justify-center bg-amber-400 hover:bg-amber-300 text-slate-950 px-2.5 py-1 rounded-lg border border-amber-300 text-xs font-black transition-all cursor-pointer shadow-xs active:scale-95 shrink-0 whitespace-nowrap"
-              title="$1 Umpire Fine Jar (Pool Banter & Tradition)"
+              title="Official's Call & Indicator Strike Jar (Pool Banter)"
             >
-              <span>$1 Fine Jar</span>
+              <span>Strike Jar</span>
             </button>
           )}
 

@@ -1,11 +1,16 @@
 export type DispatchType = 'friday_morning' | 'sunday_night' | 'tuesday_morning';
 export type DispatchCadence = 1 | 2 | 3;
 
+export const MAX_UMPIRE_POOL_CONTENDERS = 20;
+
 export interface PoolSetupConfig {
   isConfigured: boolean;
+  zeroWageringCharterAccepted?: boolean;
   leagueName: string;
   associationName: string;
   seasonYear: number;
+  maxContenders: number;
+  equipmentUnitsTarget: number;
   buyInAmount: number;
   equipmentGoalDescription: string;
   equipmentGoalTarget: number;
@@ -28,12 +33,15 @@ export interface PoolSetupConfig {
 
 export const DEFAULT_POOL_CONFIG: PoolSetupConfig = {
   isConfigured: false,
+  zeroWageringCharterAccepted: false,
   leagueName: 'Umpire Gear NFL Pool',
-  associationName: 'Youth Sports Umpire Equipment Fundraiser',
+  associationName: 'Youth Sports Officiating Equipment Crew',
   seasonYear: new Date().getFullYear(),
-  buyInAmount: 20,
-  equipmentGoalDescription: 'New chest protectors, masks & shin guards for our volunteer umpires',
-  equipmentGoalTarget: 400,
+  maxContenders: MAX_UMPIRE_POOL_CONTENDERS,
+  equipmentUnitsTarget: 12,
+  buyInAmount: 0,
+  equipmentGoalDescription: 'Chest protectors, masks, shin guards & indicators for volunteer youth umpires',
+  equipmentGoalTarget: 12,
   adminName: 'Pool Admin',
   adminEmail: '',
   adminPin: '2233',
@@ -44,21 +52,30 @@ export const DEFAULT_POOL_CONFIG: PoolSetupConfig = {
   enableElvisBot: true,
   elvisBotName: 'Elvis',
   enableFineJar: true,
-  fineJarTitle: '$1 Umpire Fine Jar',
+  fineJarTitle: "Official's Strike & Call Jar",
   enableAutoVegasFavoritesFallback: true,
   autoVegasCrownProtection: true,
   startingWeek: 1,
 };
 
-export const CONFIG_STORAGE_KEY = 'umpire_pool_setup_config_v5';
+export const CONFIG_STORAGE_KEY = 'umpire_pool_setup_config_v6';
 
 export function getSavedPoolConfig(): PoolSetupConfig {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = localStorage.getItem(CONFIG_STORAGE_KEY);
+      const raw = localStorage.getItem(CONFIG_STORAGE_KEY) || localStorage.getItem('umpire_pool_setup_config_v5');
       if (raw) {
         const parsed = JSON.parse(raw);
-        return { ...DEFAULT_POOL_CONFIG, ...parsed };
+        return {
+          ...DEFAULT_POOL_CONFIG,
+          ...parsed,
+          maxContenders: MAX_UMPIRE_POOL_CONTENDERS,
+          buyInAmount: 0,
+          fineJarTitle:
+            typeof parsed.fineJarTitle === 'string' && !parsed.fineJarTitle.includes('$')
+              ? parsed.fineJarTitle
+              : DEFAULT_POOL_CONFIG.fineJarTitle,
+        };
       }
     }
   } catch (e) {
@@ -70,7 +87,14 @@ export function getSavedPoolConfig(): PoolSetupConfig {
 export function savePoolConfig(config: PoolSetupConfig): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(config));
+      localStorage.setItem(
+        CONFIG_STORAGE_KEY,
+        JSON.stringify({
+          ...config,
+          maxContenders: MAX_UMPIRE_POOL_CONTENDERS,
+          buyInAmount: 0,
+        })
+      );
     }
   } catch (e) {
     // ignore

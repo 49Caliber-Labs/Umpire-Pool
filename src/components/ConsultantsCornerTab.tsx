@@ -4,11 +4,11 @@ import {
   Scale, 
   Smile, 
   Heart,
-  DollarSign,
+  ShieldCheck,
   Sliders
 } from 'lucide-react';
 import { ElvisBadge } from './ElvisBadge';
-import { PoolSetupConfig, getSavedPoolConfig } from '../config/leagueConfig';
+import { PoolSetupConfig, getSavedPoolConfig, MAX_UMPIRE_POOL_CONTENDERS } from '../config/leagueConfig';
 import { Player, FineItem } from '../types';
 
 interface ConsultantsCornerTabProps {
@@ -26,37 +26,36 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
 }) => {
   const cfg = poolConfig || getSavedPoolConfig();
   const activeHumanCount = players.filter(p => p.isActive !== false && !p.isElvis).length;
-  const buyInRaised = activeHumanCount * (cfg.buyInAmount || 20);
-  const fineJarRaised = fines.reduce((sum, f) => sum + (f.amount || 0), 0);
-  const totalEquipmentFund = buyInRaised + fineJarRaised;
+  const targetUnits = cfg.equipmentUnitsTarget || 12;
+  const strikesLogged = fines.reduce((sum, f) => sum + (f.amount || 1), 0);
 
   return (
     <div className="max-w-4xl mx-auto py-6 px-4 space-y-6">
-      {/* Live Equipment Fundraiser Tracker Card */}
+      {/* Live Youth Officiating Equipment Wishlist Card */}
       <div className="bg-white rounded-2xl p-5 sm:p-6 border-2 border-emerald-700/80 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div className="space-y-1">
           <div className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-emerald-800">
-            <DollarSign className="w-4 h-4 text-emerald-700" />
-            <span>{cfg.associationName} • Equipment Fund Tracker</span>
+            <ShieldCheck className="w-4 h-4 text-emerald-700" />
+            <span>{cfg.associationName} • Youth Officiating Equipment Wishlist</span>
           </div>
           <h3 className="text-lg sm:text-xl font-black text-slate-900">
-            Goal: {cfg.equipmentGoalDescription}
+            Gear Needed: {cfg.equipmentGoalDescription}
           </h3>
           <p className="text-xs text-slate-600">
-            100% of season buy-ins (${cfg.buyInAmount}/contender) and Fine Jar proceeds go directly to volunteer umpire protective gear.
+            Free community spirit organizer supporting volunteer youth sports umpires &amp; referees (zero in-app fees, wagers, or monetary payouts).
           </p>
         </div>
 
         <div className="flex items-center gap-3 self-stretch sm:self-center justify-between sm:justify-end bg-emerald-950 text-white px-4 py-3 rounded-xl border border-emerald-700 shrink-0">
           <div>
             <div className="text-[10px] uppercase tracking-wider text-emerald-300 font-bold">
-              Total Gear Fund Raised
+              Protective Gear Goal
             </div>
             <div className="text-2xl font-mono font-black text-amber-300 tabular-nums">
-              ${totalEquipmentFund}
+              {targetUnits} Items
             </div>
             <div className="text-[10px] text-emerald-200">
-              {activeHumanCount} Contenders (${buyInRaised}) {fineJarRaised > 0 ? `+ $${fineJarRaised} Jar` : ''}
+              {activeHumanCount}/{MAX_UMPIRE_POOL_CONTENDERS} Contenders{strikesLogged > 0 ? ` • ${strikesLogged} Strikes` : ''}
             </div>
           </div>
           {onOpenSetupWizard && (
@@ -73,7 +72,7 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
         </div>
       </div>
 
-      {/* Hero Origin Story Card (Short Version) */}
+      {/* Hero Origin Story Card */}
       <div className="bg-gradient-to-br from-[#1b3a2b] to-[#142d21] text-white rounded-2xl p-6 sm:p-8 shadow-md border border-emerald-800">
         <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-6 pb-6 border-b border-emerald-800/80">
           <div className="flex items-center gap-4">
@@ -86,7 +85,7 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
                 <span>Est. 1986 • A 40-Year Volunteer Tradition</span>
               </div>
               <h2 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-white">
-                Why This Pool Exists: The 1986 Umpire Story
+                Why This Pool Exists: Backing Youth Sports Officials
               </h2>
               <p className="text-emerald-200 text-sm font-medium">
                 Founded in 1986 by Little League Volunteer Umpires
@@ -107,28 +106,27 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
           </div>
         </div>
 
-        {/* Short 1986 Origin Story */}
         <div className="space-y-4 text-emerald-100/90 text-sm sm:text-base leading-relaxed font-normal">
           <p>
-            Forty years ago in <strong>1986</strong>, a dedicated group of volunteer Little League parents and umpires faced a familiar problem in youth baseball: league budgets are tight, and volunteer umpires rarely get new or safe protective gear.
+            Forty years ago in <strong>1986</strong>, a dedicated crew of volunteer Little League parents and umpires faced a familiar reality in youth sports: league budgets are tight, and volunteer officiating crews rarely get updated chest protectors, masks, or shin guards.
           </p>
           <p>
-            To raise money for new umpire equipment—and keep the crew connected all autumn—the volunteers started a simple, friendly neighborhood NFL Pick&rsquo;em Pool. About <strong>20 friends, family members, and fellow volunteers chipped in $20 for the entire 18-week season</strong>. There were no point spreads, no gambling payouts, and no complicated math—just picking outright winners for weekly bragging rights, while <strong>100% of the $400 raised went straight toward buying new chest protectors, masks, and shin guards</strong> for the umpires.
+            To keep the officiating crew connected all autumn and rally community awareness around youth umpire safety equipment, <strong>20 volunteer umpires, coaches, and supporters</strong> launched a friendly straight-up NFL Pick&rsquo;em tradition—no point spreads, no gambling payouts, and pure weekly bragging rights.
           </p>
 
           <div className="p-4 bg-emerald-950/70 rounded-xl border border-emerald-700/40 text-sm mt-4">
             <div className="font-bold text-amber-300 flex items-center gap-1.5 mb-1">
               <Heart className="w-4 h-4 text-amber-400" />
-              <span>Passing the Torch to Umpire Crews Everywhere</span>
+              <span>Free Community Software for Officiating Crews (Up to 20 Contenders)</span>
             </div>
             <p className="text-xs sm:text-sm text-emerald-100 leading-relaxed">
-              After four decades of running that pool by hand, this autonomous digital edition was built as a free template so volunteer umpire associations anywhere in the country can run their own self-driving equipment fundraiser with zero fees.
+              Published free and open-source by 49Caliber Labs so Little League umpire crews, youth soccer/basketball referees, and volunteer officials everywhere can run a camaraderie pick&rsquo;em league and coordinate protective gear wishlists with zero ads and zero fees.
             </p>
           </div>
         </div>
       </div>
 
-      {/* Official Pool Rules (The 1986 Code) */}
+      {/* Official Pool Rules */}
       <div className="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs">
         <div className="flex items-center gap-2 mb-4 pb-3 border-b border-slate-100">
           <Scale className="w-5 h-5 text-emerald-800" />
@@ -143,7 +141,7 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
               <span>1. Straight-Up Winners Only (No Point Spreads)</span>
             </h4>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Every game, every week, you simply pick the team you think will win the game outright. You earn <strong>1 point</strong> for each winning pick and 0 points for a loss (or an NFL overtime tie). Vegas odds and team records are shown on the pick cards strictly to help you decide.
+              Every game, every week, simply pick the team you think will win outright. Earn <strong>1 point</strong> per correct pick and 0 points for a loss or tie.
             </p>
           </div>
 
@@ -152,7 +150,7 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
               <span>2. Monday Night Tiebreaker (1st Place Weekly Ties Only)</span>
             </h4>
             <p className="text-xs text-slate-600 leading-relaxed">
-              When submitting your picks, enter your guess for the combined total points scored by both teams in the Monday Night Football game. If two or more contenders tie for 1st place for the week, the contender closest to the actual MNF total wins the weekly crown. <strong>No extra point is added to your season score</strong>—you can only gain points by picking game winners.
+              Enter your prediction for combined total points scored in Monday Night Football. Closest prediction breaks 1st-place weekly ties with zero bonus points added to season totals.
             </p>
           </div>
 
@@ -161,37 +159,34 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
               <span>3. Individual Kickoff Lockout</span>
             </h4>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Each game locks automatically at its scheduled kickoff time. If you miss Thursday Night Football, you can still make or change your Sunday and Monday picks right up until each game kicks off.
+              Each game locks automatically at its scheduled kickoff time. If you miss Thursday Night Football, Sunday and Monday games remain open until kickoff.
             </p>
           </div>
 
           <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200/80">
             <h4 className="font-bold text-slate-900 mb-1 flex items-center gap-1.5">
-              <span>4. ${cfg.buyInAmount} Season Fundraiser • Zero Gambling</span>
+              <span>4. Strictly Non-Monetary &amp; Zero Gambling (20-Contender Crew)</span>
             </h4>
             <p className="text-xs text-slate-600 leading-relaxed">
-              This is a community equipment fundraiser, not a betting pool. The ${cfg.buyInAmount} season contribution funds protective gear for local volunteer umpires, while contenders compete for weekly crowns and the season championship trophy.
+              This app processes zero entry fees, wagers, donations, or payouts. Contenders compete strictly for weekly bragging rights while spotlighting protective equipment needed by local youth officials.
             </p>
           </div>
         </div>
       </div>
 
-      {/* The Tradition of the Vegas Favorites Bot */}
+      {/* Vegas Favorites Bot */}
       <div className="bg-gradient-to-r from-amber-50 to-yellow-50 rounded-2xl p-6 border border-amber-200 shadow-xs">
         <div className="flex items-center justify-between mb-3">
           <div className="flex items-center gap-2">
             <span className="text-2xl">🕶️</span>
             <h3 className="text-lg font-bold text-amber-950">
-              Why &ldquo;{cfg.elvisBotName || 'Elvis'}&rdquo; Is in the Pool (The Vegas Favorites Benchmark)
+              Why &ldquo;{cfg.elvisBotName || 'Elvis'}&rdquo; Is in the Pool (Consensus Benchmark)
             </h3>
           </div>
           <ElvisBadge compact={true} botName={cfg.elvisBotName} />
         </div>
-        <p className="text-xs sm:text-sm text-amber-900/90 leading-relaxed mb-3">
-          In the original 1986 pool, a fellow volunteer umpire bought an extra ${cfg.buyInAmount} spot every single season for an honorary celebrity guest (originally dubbed <strong>&ldquo;Elvis&rdquo;</strong>) just to put an extra ${cfg.buyInAmount} into the umpire gear kitty.
-        </p>
         <p className="text-xs sm:text-sm text-amber-900/90 leading-relaxed">
-          Carrying that tradition forward in our league, <strong>{cfg.elvisBotName || 'Elvis'}</strong> serves as our honorary automated contender and locks in the official Las Vegas point-spread favorites every week—giving everyone in the pool a weekly benchmark to see who can out-pick Vegas!
+          Honoring our 1986 volunteer crew tradition, <strong>{cfg.elvisBotName || 'Elvis'}</strong> serves as an automated honorary contender that locks in consensus favorites every week—giving all 20 human contenders a weekly benchmark to beat!
         </p>
       </div>
 
@@ -200,7 +195,7 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
         <div className="flex items-center gap-2 mb-4 pb-2 border-b border-slate-100">
           <Smile className="w-5 h-5 text-emerald-800" />
           <h3 className="text-lg font-bold text-slate-900">
-            Diamond & Gridiron Umpire Wisdom
+            Diamond &amp; Gridiron Umpire Wisdom
           </h3>
         </div>
 
@@ -210,11 +205,11 @@ export const ConsultantsCornerTab: React.FC<ConsultantsCornerTabProps> = memo(({
           </div>
 
           <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 italic">
-            &ldquo;If you want to argue a call, drop $1 in the Umpire Fine Jar first. The gear fund appreciates your passion.&rdquo;
+            &ldquo;If you want to argue a call from the dugout, expect an honorary Strike Citation in the Locker Room.&rdquo;
           </div>
 
           <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-700 italic">
-            &ldquo;If you finish behind {cfg.elvisBotName || 'Elvis'} in the standings, you don&rsquo;t get to talk football at the ballpark until Thanksgiving.&rdquo;
+            &ldquo;If you finish behind {cfg.elvisBotName || 'Elvis'} in the standings, you carry the chest protectors and shin guards out to the field.&rdquo;
           </div>
         </div>
       </div>

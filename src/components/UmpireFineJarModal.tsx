@@ -1,5 +1,5 @@
 import React, { useState, memo } from 'react';
-import { X, DollarSign, Gavel, CheckCircle2, Plus, Sparkles, ShieldAlert, Heart } from 'lucide-react';
+import { X, Flag, Gavel, CheckCircle2, Plus, Sparkles, ShieldAlert, Heart } from 'lucide-react';
 import { FineItem, Player } from '../types';
 
 interface UmpireFineJarModalProps {
@@ -34,8 +34,8 @@ export const UmpireFineJarModal: React.FC<UmpireFineJarModalProps> = memo(({
 
   if (!isOpen) return null;
 
-  const totalJarAmount = fines.reduce((sum, item) => sum + item.amount, 0);
-  const collectedAmount = fines.filter(f => f.paid).reduce((sum, item) => sum + item.amount, 0);
+  const totalStrikesCount = fines.reduce((sum, item) => sum + (item.amount || 1), 0);
+  const acknowledgedCount = fines.filter(f => f.paid).reduce((sum, item) => sum + (item.amount || 1), 0);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -60,13 +60,13 @@ export const UmpireFineJarModal: React.FC<UmpireFineJarModalProps> = memo(({
             </div>
             <div>
               <div className="inline-flex items-center gap-1.5 bg-amber-400/20 border border-amber-400/40 text-amber-300 text-[10px] font-black uppercase px-2.5 py-0.5 rounded-full tracking-wider mb-1">
-                <span>⚾ 1986 Umpire Gear Tradition</span>
+                <span>⚾ 1986 Youth Officiating Tradition • Zero Cash Value</span>
               </div>
               <h2 className="text-xl sm:text-2xl font-black tracking-tight text-white">
-                $1 Umpire Fine Jar
+                Official&rsquo;s Call &amp; Indicator Strike Jar
               </h2>
               <p className="text-xs text-emerald-200 font-medium">
-                &ldquo;Arguing balls and strikes costs $1 for the Little League umpire gear fund!&rdquo;
+                &ldquo;Arguing balls and strikes earns an honorary Umpire Strike in the Locker Room!&rdquo;
               </p>
             </div>
           </div>
@@ -83,17 +83,17 @@ export const UmpireFineJarModal: React.FC<UmpireFineJarModalProps> = memo(({
         {/* Jar Counter Banner */}
         <div className="bg-amber-50 px-5 py-3.5 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <div className="bg-amber-400 text-slate-950 font-black px-3 py-1.5 rounded-xl text-sm sm:text-base flex items-center gap-1 shadow-xs border border-amber-500">
-              <DollarSign className="w-4 h-4" />
-              <span>{totalJarAmount}.00 in Jar</span>
+            <div className="bg-amber-400 text-slate-950 font-black px-3 py-1.5 rounded-xl text-sm sm:text-base flex items-center gap-1.5 shadow-xs border border-amber-500">
+              <Flag className="w-4 h-4" />
+              <span>{totalStrikesCount} {totalStrikesCount === 1 ? 'Strike' : 'Strikes'} Logged</span>
             </div>
             <div className="text-xs text-amber-950">
               <div className="font-extrabold flex items-center gap-1">
                 <Heart className="w-3.5 h-3.5 text-rose-600 fill-rose-600" />
-                <span>100% Proceeds: Little League Umpire Protective Gear</span>
+                <span>Youth Sports Officiating Spirit &amp; Protective Gear Awareness</span>
               </div>
               <div className="text-[11px] text-amber-800">
-                ${collectedAmount}.00 collected • ${totalJarAmount - collectedAmount}.00 on the honor tab
+                {acknowledgedCount} tipped cap • {totalStrikesCount - acknowledgedCount} pending apology • 100% non-monetary banter
               </div>
             </div>
           </div>
@@ -103,22 +103,21 @@ export const UmpireFineJarModal: React.FC<UmpireFineJarModalProps> = memo(({
             className="bg-[#1b3a2b] hover:bg-emerald-900 text-amber-300 font-black text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 transition-all cursor-pointer shadow-xs border border-emerald-700"
           >
             <Plus className="w-4 h-4" />
-            <span>{showAddForm ? 'Cancel Citation' : 'Toss $1 / Issue Citation'}</span>
+            <span>{showAddForm ? 'Cancel Citation' : 'Call an Umpire Strike'}</span>
           </button>
         </div>
 
         {/* Modal Body */}
         <div className="p-5 overflow-y-auto space-y-4 flex-1">
-          {/* Add Fine Form */}
           {showAddForm && (
             <form onSubmit={handleSubmit} className="bg-slate-50 p-4 rounded-2xl border-2 border-emerald-700/30 space-y-3">
               <div className="flex items-center justify-between">
                 <h4 className="text-xs font-black uppercase tracking-wider text-emerald-950 flex items-center gap-1.5">
                   <ShieldAlert className="w-4 h-4 text-amber-600" />
-                  <span>Issue Official $1 Umpire Citation</span>
+                  <span>Issue Honorary Umpire Strike Citation</span>
                 </h4>
                 <span className="text-[11px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-md">
-                  +$1.00 to Gear Fund
+                  +1 Indicator Strike (Zero Cash Value)
                 </span>
               </div>
 
@@ -154,7 +153,6 @@ export const UmpireFineJarModal: React.FC<UmpireFineJarModalProps> = memo(({
                 </div>
               </div>
 
-              {/* Preset Quick Pills */}
               <div>
                 <div className="text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-1.5 flex items-center gap-1">
                   <Sparkles className="w-3 h-3 text-amber-500" />
@@ -180,13 +178,12 @@ export const UmpireFineJarModal: React.FC<UmpireFineJarModalProps> = memo(({
                   disabled={!customReason.trim()}
                   className="bg-amber-400 hover:bg-amber-300 disabled:opacity-40 text-slate-950 font-black text-xs px-4 py-2 rounded-xl shadow-xs cursor-pointer transition-all"
                 >
-                  Drop $1 in the Umpire Jar
+                  Log Honorary Umpire Strike
                 </button>
               </div>
             </form>
           )}
 
-          {/* Fines List */}
           <div className="space-y-2.5">
             {fines.map((fine) => (
               <div
@@ -203,7 +200,7 @@ export const UmpireFineJarModal: React.FC<UmpireFineJarModalProps> = memo(({
                       ? 'bg-emerald-700 text-amber-300 border-emerald-800'
                       : 'bg-amber-100 text-amber-900 border-amber-300'
                   }`}>
-                    ${fine.amount}
+                    #{fine.amount || 1}
                   </div>
                   <div>
                     <div className="flex items-center gap-2 flex-wrap">
@@ -226,19 +223,18 @@ export const UmpireFineJarModal: React.FC<UmpireFineJarModalProps> = memo(({
                       ? 'bg-emerald-100 text-emerald-900 border-emerald-300 hover:bg-emerald-200'
                       : 'bg-amber-400 hover:bg-amber-300 text-slate-950 border-amber-500 shadow-2xs'
                   }`}
-                  title={fine.paid ? "Mark as unpaid" : "Mark $1 as paid into the jar"}
+                  title={fine.paid ? "Mark as pending cap tip" : "Tip cap to the Umpire Crew"}
                 >
                   <CheckCircle2 className={`w-3.5 h-3.5 ${fine.paid ? 'text-emerald-700' : 'text-slate-950'}`} />
-                  <span>{fine.paid ? 'In the Jar' : 'Mark Paid'}</span>
+                  <span>{fine.paid ? 'Cap Tipped' : 'Tip Cap'}</span>
                 </button>
               </div>
             ))}
           </div>
         </div>
 
-        {/* Footer Note */}
-        <div className="bg-slate-100 px-5 py-3 border-t border-slate-200 flex items-center justify-between text-[11px] text-slate-600">
-          <span>⚾ Umpire Equipment Fundraiser • 100% Volunteer Tradition</span>
+        <div className="bg-slate-100 px-5 py-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+          <span>⚾ Playful locker-room banter only (zero cash value). Local league gear drives operate offline.</span>
           <button
             onClick={onClose}
             className="font-bold text-slate-800 hover:text-slate-950 cursor-pointer"

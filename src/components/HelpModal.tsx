@@ -191,10 +191,10 @@ export const HelpModal: React.FC<HelpModalProps> = memo(({ isOpen, onClose }) =>
               <div className="p-3 bg-slate-50 rounded-lg border border-slate-200 space-y-1">
                 <div className="font-bold text-slate-900 flex items-center gap-1.5">
                   <Coins className="w-3.5 h-3.5 text-amber-600" />
-                  <span>$1 Umpire Fine Jar</span>
+                  <span>Official&rsquo;s Call &amp; Strike Jar</span>
                 </div>
                 <p className="text-slate-600">
-                  A fun, honorary tradition inspired by our 1986 roots. Toss in a dollar for bad picks or missed calls—100% of proceeds fund youth sports umpire gear and protective masks.
+                  A playful, non-monetary tradition inspired by our 1986 volunteer officiating crew roots. Log honorary Umpire Strikes for bad picks or missed calls while spotlighting needed youth officiating equipment.
                 </p>
               </div>
 

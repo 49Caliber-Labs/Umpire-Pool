@@ -172,7 +172,7 @@ export const AppNavigation: React.FC<NavigationProps> = memo(({
                   </h1>
                 </div>
                 <p className="text-[10px] sm:text-xs text-emerald-200/90 leading-tight mt-0.5">
-                  {cfg.associationName || 'Umpire Equipment Fundraiser'} • ${cfg.buyInAmount || 20} Straight-Up
+                  {cfg.associationName || 'Youth Officiating Gear Crew'} • Free Straight-Up (Max 20)
                 </p>
               </div>
             </div>
@@ -305,14 +305,14 @@ export const AppNavigation: React.FC<NavigationProps> = memo(({
                 <span>Tools</span>
               </button>
 
-              {/* $1 Fine Jar (Desktop/Tablet) */}
+              {/* Official's Strike Jar (Desktop/Tablet) */}
               {onOpenFineJar && cfg.enableFineJar !== false && (
                 <button
                   onClick={onOpenFineJar}
                   className="hidden sm:inline-flex h-8 px-2.5 sm:px-3 rounded-lg text-xs font-black items-center justify-center gap-1.5 border border-amber-300 bg-amber-400 hover:bg-amber-300 text-slate-950 transition-all cursor-pointer shadow-2xs active:scale-95 shrink-0 whitespace-nowrap"
-                  title="Umpire Equipment Fine Jar"
+                  title="Official's Call & Indicator Strike Jar (Non-Monetary Banter)"
                 >
-                  <span>$1 Fine Jar</span>
+                  <span>Strike Jar</span>
                 </button>
               )}
 
@@ -504,7 +504,7 @@ export const AppNavigation: React.FC<NavigationProps> = memo(({
                 </button>
               )}
 
-              {/* $1 Fine Jar */}
+              {/* Official's Strike Jar */}
               {onOpenFineJar && (
                 <button
                   onClick={() => {
@@ -515,7 +515,7 @@ export const AppNavigation: React.FC<NavigationProps> = memo(({
                 >
                   <span className="flex items-center gap-2">
                     <Coins className="w-4 h-4 text-slate-950" />
-                    <span>$1 Umpire Fine Jar</span>
+                    <span>Official&rsquo;s Call &amp; Strike Jar</span>
                   </span>
                   <span className="text-[10px] bg-slate-950 text-amber-300 px-2 py-0.5 rounded font-bold">Open Jar</span>
                 </button>

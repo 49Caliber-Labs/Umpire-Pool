@@ -958,6 +958,11 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
   const handleSavePlayerContact = (e: React.FormEvent) => {
     e.preventDefault();
     if (editingPlayer) {
+      const activeHumans = players.filter(p => p.isActive !== false && !p.isElvis && p.id !== 'elvis').length;
+      if (!editingPlayer.isElvis && editIsActive && editingPlayer.isActive === false && activeHumans >= 20) {
+        window.alert(`Umpire Pool Edition is capped at 20 active human contenders (${activeHumans}/20).`);
+        return;
+      }
       onUpdatePlayerContact(
         editingPlayer.id,
         editEmail,
@@ -1071,7 +1076,7 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
               type="button"
               onClick={onOpenSetupWizard}
               className="flex items-center justify-center gap-1.5 bg-amber-400 hover:bg-amber-300 text-slate-950 font-black text-xs px-3.5 py-2 rounded-xl border-2 border-amber-300 transition-all cursor-pointer shadow-xs active:scale-95 shrink-0"
-              title="Open Pool Setup Wizard to configure League Name, Equipment Goals, Buy-in, Dispatch Cadence, and Roster"
+              title="Open Pool Setup Wizard to configure League Name, Officiating Equipment Wishlist, Dispatch Cadence, and Roster (Max 20)"
             >
               <span>⚙️ Pool Setup Wizard</span>
             </button>
@@ -1091,9 +1096,9 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
             <button
               onClick={onOpenFineJar}
               className="flex items-center justify-center bg-amber-400 hover:bg-amber-300 text-slate-950 px-2.5 py-1 rounded-lg border border-amber-300 text-xs font-black transition-all cursor-pointer shadow-xs active:scale-95 shrink-0 whitespace-nowrap"
-              title="$1 Umpire Fine Jar (Pool Banter & Tradition)"
+              title="Official's Call & Indicator Strike Jar (Pool Banter)"
             >
-              <span>$1 Fine Jar</span>
+              <span>Strike Jar</span>
             </button>
           )}
         </div>

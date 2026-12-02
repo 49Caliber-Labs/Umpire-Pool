@@ -10,3 +10,7 @@ data/pool-storage*.json
 data/*-archive.json
 .agents/
 .antigravity/
+releases/
+release-assets/
+*.jks
+*.keystore

@@ -472,7 +472,7 @@ export const LegacyPickSheetViewer: React.FC<LegacyPickSheetViewerProps> = memo(
           </div>
 
           <div className="text-right text-xs opacity-90 hidden sm:block">
-            <div className="font-bold">100% Proceeds to Umpire Gear Locker</div>
+            <div className="font-bold">Youth Sports Officiating Equipment Edition</div>
             <div className="text-[11px] opacity-75">Pool Admin: {poolCfg.adminName}</div>
           </div>
         </div>
@@ -818,7 +818,7 @@ export const LegacyPickSheetViewer: React.FC<LegacyPickSheetViewerProps> = memo(
 
             {/* Bottom Rules & Association Note */}
             <div className="text-[11px] text-center text-slate-600 border-t-2 border-slate-900 pt-3">
-              {poolCfg.leagueName} • {poolCfg.associationName} • Straight-Up Picks (No Point Spreads) • 100% Proceeds to Umpire Gear
+              {poolCfg.leagueName} • {poolCfg.associationName} • Straight-Up Picks (No Point Spreads) • Free Officiating Crew Edition
             </div>
           </div>
         )}

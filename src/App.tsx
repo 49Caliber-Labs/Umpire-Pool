@@ -9,7 +9,7 @@ import { LockerRoomTab } from './components/LockerRoomTab';
 import { HelpModal } from './components/HelpModal';
 import { UmpireFineJarModal } from './components/UmpireFineJarModal';
 import { SetupWizardModal } from './components/SetupWizardModal';
-import { PoolSetupConfig, getSavedPoolConfig, savePoolConfig } from './config/leagueConfig';
+import { PoolSetupConfig, getSavedPoolConfig, savePoolConfig, MAX_UMPIRE_POOL_CONTENDERS } from './config/leagueConfig';
 import { fetchLiveNFLScores, broadcastGames } from './utils/liveScoringService';
 import { 
   pruneLegacyLocalStorage, 
@@ -750,6 +750,13 @@ export default function App() {
     if (!cleanName) {
       return { success: false, error: 'Contender name is required.' };
     }
+    const activeHumans = players.filter(p => p.isActive !== false && !p.isElvis && p.id !== 'elvis');
+    if (activeHumans.length >= MAX_UMPIRE_POOL_CONTENDERS) {
+      return {
+        success: false,
+        error: `Umpire Pool Edition is capped at ${MAX_UMPIRE_POOL_CONTENDERS} active human contenders (${activeHumans.length}/${MAX_UMPIRE_POOL_CONTENDERS}).`
+      };
+    }
     const newPlayer: Player = {
       id: `${cleanName.toLowerCase().replace(/[^a-z0-9]/g, '')}-${Date.now().toString(36)}`,
       name: cleanName,
@@ -805,7 +812,7 @@ export default function App() {
       console.warn('[App] Failed to add contender on server:', err);
       return { success: true };
     }
-  }, []);
+  }, [players]);
 
   // Admin overriding picks for senior members (bypasses lockout)
   const handleAdminSavePicks = useCallback((contenderName: string, gamePicks: Record<number, string>, tiebreaker: number | '') => {
@@ -1519,10 +1526,10 @@ export default function App() {
       <footer className="bg-white border-t border-slate-200/80 py-6 px-4 mt-12 text-center text-xs text-slate-500">
         <div className="max-w-4xl mx-auto space-y-1.5">
           <p className="font-semibold text-slate-700">
-            {poolConfig.leagueName} • {poolConfig.associationName} • 100% Proceeds to Protective Umpire Gear
+            {poolConfig.leagueName} • {poolConfig.associationName} • Youth Sports Officiating Equipment Edition (Max {MAX_UMPIRE_POOL_CONTENDERS} Contenders)
           </p>
           <p className="text-[11px] text-slate-400">
-            Inspired by the 1986 40-Year Umpire Tradition • Straight Up Picks • 1 Pt Per Win • MNF 1st-Place Tiebreaker
+            Inspired by the 1986 40-Year Umpire Tradition • Free &amp; Non-Monetary • Straight-Up Picks • Zero Ads Ever
           </p>
         </div>
       </footer>

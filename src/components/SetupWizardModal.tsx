@@ -15,7 +15,7 @@ import {
   CheckCircle2,
   AlertTriangle
 } from 'lucide-react';
-import { PoolSetupConfig, DEFAULT_POOL_CONFIG, DispatchCadence } from '../config/leagueConfig';
+import { PoolSetupConfig, DEFAULT_POOL_CONFIG, DispatchCadence, MAX_UMPIRE_POOL_CONTENDERS } from '../config/leagueConfig';
 import { Player } from '../types';
 
 interface SetupWizardModalProps {
@@ -44,10 +44,15 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
   const [isCheckingLiveWeek, setIsCheckingLiveWeek] = useState(false);
   const [showMidseasonConfirm, setShowMidseasonConfirm] = useState(false);
 
-  // Step 2: League & Equipment Fund Settings
+  // Step 1 Charter & Step 2: League & Officiating Equipment Wishlist Settings
+  const [charterAccepted, setCharterAccepted] = useState<boolean>(
+    Boolean(initialConfig.zeroWageringCharterAccepted || initialConfig.isConfigured)
+  );
   const [leagueName, setLeagueName] = useState(initialConfig.leagueName || DEFAULT_POOL_CONFIG.leagueName);
   const [associationName, setAssociationName] = useState(initialConfig.associationName || DEFAULT_POOL_CONFIG.associationName);
-  const [buyInAmount, setBuyInAmount] = useState(initialConfig.buyInAmount || 20);
+  const [equipmentUnitsTarget, setEquipmentUnitsTarget] = useState<number>(
+    initialConfig.equipmentUnitsTarget || DEFAULT_POOL_CONFIG.equipmentUnitsTarget || 12
+  );
   const [equipmentGoalDescription, setEquipmentGoalDescription] = useState(
     initialConfig.equipmentGoalDescription || DEFAULT_POOL_CONFIG.equipmentGoalDescription
   );
@@ -74,7 +79,11 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
   const [enableElvisBot, setEnableElvisBot] = useState(initialConfig.enableElvisBot !== false);
   const [elvisBotName, setElvisBotName] = useState(initialConfig.elvisBotName || 'Elvis');
   const [enableFineJar, setEnableFineJar] = useState(initialConfig.enableFineJar !== false);
-  const [fineJarTitle, setFineJarTitle] = useState(initialConfig.fineJarTitle || '$1 Umpire Fine Jar');
+  const [fineJarTitle, setFineJarTitle] = useState(
+    initialConfig.fineJarTitle && !initialConfig.fineJarTitle.includes('$')
+      ? initialConfig.fineJarTitle
+      : "Official's Strike & Call Jar"
+  );
   const [enableAutoVegasFavoritesFallback, setEnableAutoVegasFavoritesFallback] = useState(
     initialConfig.enableAutoVegasFavoritesFallback !== false
   );
@@ -104,18 +113,26 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
   const [newPlayerEmail, setNewPlayerEmail] = useState('');
   const [newPlayerTagline, setNewPlayerTagline] = useState('');
 
-  // Auto-detect authoritative live NFL week on open
+  // Auto-detect authoritative live NFL week on open (Server first, direct ESPN HTTPS fallback for mobile APK)
   useEffect(() => {
     if (!isOpen) return;
     setShowMidseasonConfirm(false);
     fetch('/api/nfl/live-week')
-      .then(r => r.json())
+      .then(r => (r.ok ? r.json() : Promise.reject(new Error('no local api'))))
       .then(data => {
         if (data?.detectedWeek && typeof data.detectedWeek === 'number') {
           setDetectedEspnWeek(data.detectedWeek);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        fetch('https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard')
+          .then(r => r.json())
+          .then(espn => {
+            const wk = Number(espn?.week?.number);
+            if (wk >= 1 && wk <= 18) setDetectedEspnWeek(wk);
+          })
+          .catch(() => {});
+      });
   }, [isOpen]);
 
   // Guaranteed #1 Contender: Pool Admin who set everything up
@@ -145,10 +162,16 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
   if (!isOpen) return null;
 
   const humanContendersCount = fullHumanRoster.length;
-  const projectedFundTotal = humanContendersCount * (Number(buyInAmount) || 20);
+  const isRosterAtMaxCap = humanContendersCount >= MAX_UMPIRE_POOL_CONTENDERS;
 
   const handleAddContender = (e: React.FormEvent) => {
     e.preventDefault();
+    if (fullHumanRoster.length >= MAX_UMPIRE_POOL_CONTENDERS) {
+      window.alert(
+        `Umpire Pool Edition supports up to ${MAX_UMPIRE_POOL_CONTENDERS} active human contenders (${fullHumanRoster.length}/${MAX_UMPIRE_POOL_CONTENDERS} filled).`
+      );
+      return;
+    }
     const cleanName = newPlayerName.trim();
     if (!cleanName) return;
 
@@ -188,7 +211,7 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
   // Step 1 of Launch: Scrape live NFL week and prompt if midseason (> Week 1)
   const handleInitiateLaunch = async () => {
     setIsCheckingLiveWeek(true);
-    let liveWeek = detectedEspnWeek || 6;
+    let liveWeek = detectedEspnWeek || 1;
     try {
       const res = await fetch('/api/nfl/live-week');
       if (res.ok) {
@@ -197,8 +220,22 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
           liveWeek = data.detectedWeek;
           setDetectedEspnWeek(liveWeek);
         }
+      } else {
+        throw new Error('fallback');
       }
-    } catch (e) {}
+    } catch {
+      try {
+        const espnRes = await fetch('https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard');
+        if (espnRes.ok) {
+          const espn = await espnRes.json();
+          const wk = Number(espn?.week?.number);
+          if (wk >= 1 && wk <= 18) {
+            liveWeek = wk;
+            setDetectedEspnWeek(wk);
+          }
+        }
+      } catch {}
+    }
     setIsCheckingLiveWeek(false);
 
     // If NFL season is already underway (Week > 1), require explicit Yes/No confirmation
@@ -230,14 +267,18 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
         });
       }
 
+      const cleanUnits = Math.max(1, Math.min(200, Number(equipmentUnitsTarget) || 12));
       const finalConfig: PoolSetupConfig = {
         isConfigured: true,
+        zeroWageringCharterAccepted: true,
         leagueName: leagueName.trim() || DEFAULT_POOL_CONFIG.leagueName,
         associationName: associationName.trim() || DEFAULT_POOL_CONFIG.associationName,
         seasonYear: new Date().getFullYear(),
-        buyInAmount: Number(buyInAmount) || 20,
+        maxContenders: MAX_UMPIRE_POOL_CONTENDERS,
+        equipmentUnitsTarget: cleanUnits,
+        buyInAmount: 0,
         equipmentGoalDescription: equipmentGoalDescription.trim() || DEFAULT_POOL_CONFIG.equipmentGoalDescription,
-        equipmentGoalTarget: projectedFundTotal > 0 ? projectedFundTotal : 400,
+        equipmentGoalTarget: cleanUnits,
         adminName: adminContender.name,
         adminEmail: adminContender.email,
         adminPin: cleanPin,
@@ -247,7 +288,7 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
         enableElvisBot,
         elvisBotName: elvisBotName.trim() || 'Elvis',
         enableFineJar,
-        fineJarTitle: fineJarTitle.trim() || '$1 Umpire Equipment Jar',
+        fineJarTitle: fineJarTitle.trim().replace(/\$/g, '') || "Official's Strike & Call Jar",
         enableAutoVegasFavoritesFallback,
         autoVegasCrownProtection,
         startingWeek: confirmedWeek,
@@ -276,17 +317,17 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
             <div>
               <div className="flex items-center gap-2">
                 <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
-                  Umpire Equipment Fundraiser Template
+                  Youth Sports Officiating Equipment Edition (Up to 20 Contenders)
                 </span>
                 <span className="text-[10px] bg-emerald-800 text-emerald-100 px-2 py-0.5 rounded font-semibold">
                   Step {step} of 4
                 </span>
               </div>
               <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-white">
-                {step === 1 && 'Welcome & The 40-Year Umpire Pool Story'}
-                {step === 2 && 'League Identity & Equipment Fund Goal'}
-                {step === 3 && 'Weekly Email Dispatches & Pool Traditions'}
-                {step === 4 && 'Contender Roster & Launch Pool'}
+                {step === 1 && 'Welcome & Youth Sports Officiating Charter'}
+                {step === 2 && 'League Identity & Protective Gear Wishlist'}
+                {step === 3 && 'Weekly Email Dispatches & Crew Traditions'}
+                {step === 4 && 'Contender Roster (Max 20) & Launch Pool'}
               </h2>
             </div>
           </div>
@@ -344,21 +385,21 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
                   Forty years ago in 1986, a dedicated group of volunteer Little League parents and umpires faced a familiar problem in youth baseball: league budgets are tight, and volunteer umpires rarely get new or safe protective gear.
                 </p>
                 <p className="text-sm text-emerald-100 leading-relaxed">
-                  To help fund the equipment locker, the crew started a simple, friendly neighborhood NFL Pick&rsquo;em Pool. About 20 friends, family members, and league volunteers chipped in <strong>$20 for the entire 18-week season</strong>. There were no point spreads, no gambling payouts, and no complicated math—just picking outright winners for weekly bragging rights, while <strong>100% of the $400 raised went straight toward buying new chest protectors, masks, and shin guards</strong> for the umpires.
+                  To keep the officiating crew connected all autumn and spotlight needed umpire safety equipment, <strong>20 volunteer umpires, coaches, and supporters</strong> ran a simple, friendly neighborhood NFL Pick&rsquo;em tradition—no point spreads, no gambling payouts, and pure weekly bragging rights while rallying local support for new chest protectors, masks, and shin guards.
                 </p>
                 <p className="text-sm text-amber-200/95 italic bg-emerald-900/60 p-3 rounded-lg border border-emerald-700/60">
-                  After four decades of running that pool by hand, this autonomous digital edition was built as a free template so Little League umpire crews and youth sports volunteers anywhere in the country can run their own self-driving fundraiser with zero fees.
+                  After four decades of running that tradition by hand, this free, open-source edition was built by 49Caliber Labs so youth sports officiating crews everywhere can organize a 20-contender camaraderie pick&rsquo;em league and track needed protective gear with zero ads and zero fees.
                 </p>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
                   <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5 mb-1">
-                    <DollarSign className="w-4 h-4 text-emerald-700" />
-                    <span>100% Gear Fundraiser</span>
+                    <Shield className="w-4 h-4 text-emerald-700" />
+                    <span>Protective Gear Wishlist</span>
                   </div>
                   <p className="text-xs text-slate-600">
-                    No cash prizes or gambling. A single $20 season buy-in per contender funds your umpire equipment locker.
+                    100% free &amp; non-monetary in-app. Track chest protectors, masks, shin guards &amp; indicators needed by your officiating crew.
                   </p>
                 </div>
 
@@ -375,13 +416,25 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
                 <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200">
                   <div className="font-bold text-xs text-slate-900 flex items-center gap-1.5 mb-1">
                     <Sparkles className="w-4 h-4 text-emerald-700" />
-                    <span>Runs Autonomously</span>
+                    <span>Up to 20 Contenders</span>
                   </div>
                   <p className="text-xs text-slate-600">
-                    The Master Timeclock scrapes live ESPN scores, odds, and injuries, grades the spreadsheet, and drafts your weekly emails.
+                    Syncs live ESPN scores &amp; matchups automatically and formats clean weekly crew dispatches with zero ads.
                   </p>
                 </div>
               </div>
+
+              <label className="flex items-start gap-2.5 p-3.5 rounded-xl bg-emerald-50 border-2 border-emerald-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={charterAccepted}
+                  onChange={e => setCharterAccepted(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-emerald-700 cursor-pointer"
+                />
+                <span className="text-xs font-bold text-slate-800 leading-relaxed">
+                  I confirm this pool is operated strictly for free community camaraderie and non-monetary youth officiating equipment wishlist awareness—with zero entry fees, wagers, donations, or monetary payouts processed in this app.
+                </span>
+              </label>
             </div>
           )}
 
@@ -419,34 +472,34 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 bg-emerald-50/70 rounded-xl border border-emerald-200">
                 <div>
                   <label className="block text-xs font-bold text-emerald-950 mb-1">
-                    Season Buy-In Per Contender ($)
+                    Gear Items Needed (Qty)
                   </label>
                   <input
                     type="number"
                     min={1}
-                    max={500}
-                    value={buyInAmount}
-                    onChange={e => setBuyInAmount(Number(e.target.value))}
+                    max={200}
+                    value={equipmentUnitsTarget}
+                    onChange={e => setEquipmentUnitsTarget(Number(e.target.value))}
                     className="w-full px-3 py-2 rounded-lg border border-emerald-300 bg-white text-sm font-bold text-emerald-950 focus:outline-none focus:border-emerald-700"
                   />
                   <span className="text-[11px] text-emerald-800 mt-0.5 block">
-                    Classic tradition: $20 for the full season
+                    Protective gear wishlist count (e.g., 12 items)
                   </span>
                 </div>
 
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-bold text-emerald-950 mb-1">
-                    What Equipment Are You Raising Money For?
+                    Youth Officiating Protective Equipment Wishlist
                   </label>
                   <input
                     type="text"
                     value={equipmentGoalDescription}
                     onChange={e => setEquipmentGoalDescription(e.target.value)}
-                    placeholder="e.g. New Chest Protectors, Masks, Shin Guards & Plate Brushes"
+                    placeholder="e.g. Chest Protectors, Masks, Shin Guards, Indicators & Plate Brushes"
                     className="w-full px-3 py-2 rounded-lg border border-emerald-300 bg-white text-sm font-semibold text-slate-900 focus:outline-none focus:border-emerald-700"
                   />
                   <span className="text-[11px] text-emerald-800 mt-0.5 block">
-                    20 contenders at ${buyInAmount || 20} = <strong>${(Number(buyInAmount) || 20) * 20}</strong> for your umpire gear locker.
+                    Crew Wishlist Goal: <strong>{equipmentUnitsTarget || 12} pieces</strong> of youth officiating equipment (non-monetary wishlist).
                   </span>
                 </div>
               </div>
@@ -639,13 +692,13 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
                   )}
                 </div>
 
-                {/* $1 Umpire Fine Jar */}
+                {/* Official's Call & Indicator Strike Jar */}
                 <div className="p-4 rounded-xl border border-slate-200 bg-slate-50 space-y-2.5">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Coins className="w-4 h-4 text-amber-600" />
                       <span className="font-bold text-xs sm:text-sm text-slate-900">
-                        $1 Umpire Equipment Fine Jar
+                        Official&rsquo;s Call &amp; Strike Jar (Zero Cash)
                       </span>
                     </div>
                     <input
@@ -656,18 +709,18 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
                     />
                   </div>
                   <p className="text-xs text-slate-600 leading-relaxed">
-                    Lets the Crew Chief issue friendly $1 fines for arguing with the umpire, whining about Monday Night Football, or cellar-dwelling—adding extra bucks straight into the gear jar.
+                    Lets the Crew Chief log playful honorary Umpire Strikes for arguing balls and strikes, whining about Monday Night Football, or cellar-dwelling (100% non-monetary banter).
                   </p>
                   {enableFineJar && (
                     <div>
                       <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                        Fine Jar Label:
+                        Strike Jar Label:
                       </label>
                       <input
                         type="text"
                         value={fineJarTitle}
                         onChange={e => setFineJarTitle(e.target.value)}
-                        placeholder="$1 Umpire Equipment Jar"
+                        placeholder="Official's Strike & Call Jar"
                         className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold"
                       />
                     </div>
@@ -727,10 +780,10 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
               <div className="flex flex-wrap items-center justify-between gap-2 bg-emerald-50 p-3.5 rounded-xl border border-emerald-200">
                 <div>
                   <div className="text-xs font-black text-emerald-950">
-                    Contender Roster ({humanContendersCount} Human {humanContendersCount === 1 ? 'Contender' : 'Contenders'}{enableElvisBot ? ' + Elvis Bot' : ''} • ${projectedFundTotal} Equipment Fund)
+                    Contender Roster ({humanContendersCount} / {MAX_UMPIRE_POOL_CONTENDERS} Human {humanContendersCount === 1 ? 'Contender' : 'Contenders'}{enableElvisBot ? ' + Elvis Bot' : ''} • {equipmentUnitsTarget || 12} Gear Items Goal)
                   </div>
                   <div className="text-[11px] text-emerald-800">
-                    You ({adminContender.name}) are automatically Contender #1 on the roster. Add your fellow umpires and supporters below.
+                    You ({adminContender.name}) are automatically Contender #1 on the roster. Add up to {MAX_UMPIRE_POOL_CONTENDERS - 1} fellow officials and supporters below.
                   </div>
                 </div>
                 {otherContenders.length > 0 && (
@@ -769,10 +822,11 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
                 />
                 <button
                   type="submit"
-                  className="sm:col-span-2 px-3 py-2 rounded-lg bg-[#1b3a2b] hover:bg-emerald-800 text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
+                  disabled={isRosterAtMaxCap}
+                  className="sm:col-span-2 px-3 py-2 rounded-lg bg-[#1b3a2b] hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1 cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>Add</span>
+                  <span>{isRosterAtMaxCap ? '20/20 Full' : 'Add'}</span>
                 </button>
               </form>
 
@@ -904,8 +958,9 @@ export const SetupWizardModal: React.FC<SetupWizardModalProps> = memo(({
             {step < 4 ? (
               <button
                 type="button"
+                disabled={step === 1 && !charterAccepted}
                 onClick={() => setStep((step + 1) as 1 | 2 | 3 | 4)}
-                className="px-5 py-2.5 rounded-xl bg-[#1b3a2b] hover:bg-emerald-800 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
+                className="px-5 py-2.5 rounded-xl bg-[#1b3a2b] hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-black inline-flex items-center gap-1.5 shadow-sm cursor-pointer"
               >
                 <span>Continue</span>
                 <ArrowRight className="w-3.5 h-3.5" />
