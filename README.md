@@ -1,28 +1,42 @@
-# Youth Sports Umpire Gear NFL Pool Fundraiser
+# Umpire Pool Gear Edition (Youth Sports Officiating Edition)
 
-An open-source, white-label NFL Pick'em Football Pool platform built for **Little Leagues, youth sports associations, and non-profit officiating organizations** to raise dedicated funds for umpire and referee protective gear (chest protectors, masks, shin guards, and training equipment).
+[![License: MIT](https://img.shields.io/badge/License-MIT-059669.svg)](LICENSE)
+[![Price: 100% Free](https://img.shields.io/badge/Price-100%25_Free_%26_Zero_Ads-0284c7.svg)](https://49caliber.com/umpire-pool/)
+[![Policy: Strictly Non-Monetary](https://img.shields.io/badge/Policy-Strictly_Non--Monetary_(Zero_Wagering)-10b981.svg)](https://49caliber.com/umpire-pool/privacy.html)
+[![Package ID](https://img.shields.io/badge/Google_Play-com.caliber49labs.umpirepool-334155.svg)](https://49caliber.com/umpire-pool/)
+
+**Umpire Pool Gear Edition** (`com.caliber49labs.umpirepool`) is a 100% free, MIT open-source straight-up NFL pick'em organizer and volunteer protective equipment wishlist tracker built by **[49Caliber Labs](https://49caliber.com)** to unite Little League umpire crews, youth sports referees, and volunteer officiating boards (up to **20 human contenders**).
+
+- **Live Web / PWA Application:** [https://49caliber.com/umpire-pool/](https://49caliber.com/umpire-pool/)
+- **Google Play Privacy Policy:** [https://49caliber.com/umpire-pool/privacy.html](https://49caliber.com/umpire-pool/privacy.html)
+- **GitHub Releases:** [https://github.com/49Caliber-Labs/Umpire-Pool/releases](https://github.com/49Caliber-Labs/Umpire-Pool/releases)
 
 ---
 
-## Key Features
+## Strictly Non-Monetary & Zero-Gambling Policy
 
-- **5-Step League Setup Wizard (Opens Automatically on First Launch)**:
-  - Customize your league name, youth sports association, entry fee, and umpire equipment fundraising split.
-  - Automatically sets the Pool Admin as Contender #1 on the roster.
-  - **Midseason Launch Protection**: Automatically queries the live ESPN NFL calendar on launch; if the NFL season is already underway (`Week > 1`), prompts the Pool Admin for confirmation before launching into the active week.
-- **Add Contenders at Any Point**:
-  - Add new contenders mid-week or mid-season directly from **Admin Hub → Roster Management ("+ Add Contender")** or via the **Setup Wizard** without wiping existing contenders' active picks, dispatches, fines, chat history, or compiled season standings.
+**Umpire Pool Gear Edition** processes **zero entry fees, wagers, donations, or monetary payouts**. All weekly picks, standings, and Official's Call Strike Jar citations carry **zero monetary value**; any local booster club or youth league protective equipment drives occur strictly offline outside this application. Published free forever under the MIT License with zero advertisements, zero tracking SDKs, and zero recurring subscriptions.
+
+---
+
+## Key Capabilities
+
+- **Officiating Protective Gear Wishlist Tracker**:
+  - Spotlight the protective gear your volunteer crew needs—chest protectors, masks, shin guards, plate shoes, ball bags, and indicator clickers.
+- **20-Contender Crew Roster & 5-Step Setup Wizard**:
+  - Purpose-built for local Little League umpire crews, youth soccer/basketball referee staffs, and volunteer boards (up to **20 human contenders** + optional honorary consensus pacer bot).
+  - **Midseason Launch Protection**: Queries the live ESPN NFL calendar on launch; if the season is already underway (`Week > 1`), prompts the Pool Admin before initializing into the active week.
+  - Add contenders mid-week or mid-season from **Admin Hub → Roster Management ("+ Add Contender")** without overwriting existing picks, dispatches, chat history, or season standings.
 - **Power-Outage & Server-Restart Resilience**:
-  - Atomic disk persistence (`data/pool-storage.json`) paired with an automatic rolling backup (`data/pool-storage.bak.json`).
-  - Automatic recovery from `pool-storage.bak.json` if a power outage occurs mid-write.
+  - Atomic disk persistence (`data/pool-storage.json`) paired with an automatic rolling backup (`data/pool-storage.bak.json`) and crash recovery.
   - Once configured (`isConfigured: true`), server restarts never overwrite the active week, game slate, or contender picks.
-- **Zero-Friction Contender Picking**:
-  - Straight-up weekly NFL game picks (1 point per win) with a Monday Night Football combined-points tiebreaker.
-  - Optional **Elvis (Vegas Favorites Pacer)** automated contender that picks the point-spread favorites each week.
-- **Automated Weekly Dispatches & Exports**:
-  - Generates Friday Night Wire, Sunday Night Recap, and Tuesday Final dispatches with one-click **PDF** and **Word (.docx)** exports.
-- **1986 Two-Edition Classic & $1 Umpire Fine Jar**:
-  - Includes the short 1986 volunteer umpire origin story and an optional $1 Umpire Fine Jar for good-natured locker room banter that goes 100% toward the umpire gear fund.
+- **Straight-Up Weekly Picks & Kickoff Lockouts**:
+  - 1 point per outright game win with a Monday Night Football combined-points tiebreaker and automatic per-game kickoff lockouts.
+  - Optional **Elvis (Consensus Favorites Pacer)** automated bot contender.
+- **Official's Call & Honorary Indicator Strike Jar**:
+  - Playful, strictly non-monetary locker-room banter logging honorary Umpire Strikes for questioning the strike zone, alongside the 1986 volunteer umpire origin story.
+- **Automated Weekly Dispatches & Printable Sheets**:
+  - Generates *Friday Wire*, *Sunday Recap*, and *Tuesday Final* standings recaps with one-click **PDF** and **Word (`.docx`)** exports plus 32 team color themes and landscape master scoring sheets.
 
 ---
 
@@ -48,7 +62,7 @@ cp .env.example .env.local
 ```bash
 npm run dev
 ```
-Open `http://localhost:3000` in your browser. On first launch, the **Umpire Fundraiser Pool Setup Wizard** opens automatically so you can configure your league and launch your roster.
+Open `http://localhost:3000` in your browser. On first launch, the **Setup Wizard** opens automatically to configure your officiating crew name and roster.
 
 ---
 
@@ -59,9 +73,10 @@ Open `http://localhost:3000` in your browser. On first launch, the **Umpire Fund
   npm run build
   ```
 - **Export / Restore JSON Backups**:
-  Use **Admin Hub → System Operations** (or `GET /api/admin/export-backup` and `POST /api/admin/import-backup`) at any time to download or restore a full snapshot of your pool state.
+  Use **Admin Hub → System Operations → Download Full JSON Backup** at the end of each week for off-machine archival, or **Restore JSON Backup** to migrate between hosts.
 
 ---
 
-## License
-Released under the **MIT License**. Built to support volunteer youth sports umpires and referees everywhere.
+## Open-Source License
+
+MIT License — Copyright (c) 2026 **49Caliber Labs, Inc.** ([LICENSE](LICENSE)). Free and open-source for youth sports associations, officiating crews, and community use.
