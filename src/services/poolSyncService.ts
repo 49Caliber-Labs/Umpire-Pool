@@ -1,6 +1,7 @@
 import { Game, Player, PlayerPickData, WeeklyDispatch, ChatMessage, FineItem, SeasonHistory } from '../types';
 import { generateDispatchPayload, sendGmailMessage, createGmailDraft, getCachedAccessToken } from './gmailService';
-import { doc, setDoc, collection } from 'firebase/firestore';
+import { getAdminAuthHeaders } from '../utils/adminAuth';
+import { doc, setDoc } from 'firebase/firestore';
 import { db } from '../lib/firebase-client';
 
 export interface PoolDataResponse {
@@ -100,22 +101,14 @@ export async function savePicksGlobally(
     submittedAt: timestamp
   };
 
-  // Channel 1: Persist directly to Firestore Cloud (Real-time sync to all active clients)
+  // Channel 1: Authoritative Server API first (enforces kickoff locks, merges & syncs to Cloud Firestore)
   try {
-    if (db) {
-      await setDoc(doc(db, 'picks', contenderName), pickData, { merge: true });
-      cloudSaved = true;
-      console.log(`[Firestore] Successfully persisted picks for ${contenderName} directly to cloud.`);
-    }
-  } catch (fsErr) {
-    console.warn(`[Firestore] Direct cloud save skipped/failed for ${contenderName} (continuing to server backup):`, fsErr);
-  }
-
-  // Channel 2: Guaranteed Server API backup (Durable disk storage and authorative merge)
-  try {
+    const headers = adminOverride
+      ? getAdminAuthHeaders({ 'Content-Type': 'application/json' })
+      : { 'Content-Type': 'application/json' };
     const res = await fetch('/api/picks', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         contenderName,
         picks,
@@ -135,6 +128,19 @@ export async function savePicksGlobally(
     }
   } catch (srvErr) {
     console.warn(`[SyncService] Server backup network error for ${contenderName}:`, srvErr);
+  }
+
+  // Channel 2: Direct Firestore Cloud fallback ONLY when local server is unreachable (standalone/offline mode)
+  if (!serverSaved) {
+    try {
+      if (db) {
+        await setDoc(doc(db, 'picks', contenderName), pickData, { merge: true });
+        cloudSaved = true;
+        console.log(`[Firestore] Fallback persisted picks for ${contenderName} directly to cloud.`);
+      }
+    } catch (fsErr) {
+      console.warn(`[Firestore] Direct cloud fallback skipped/failed for ${contenderName}:`, fsErr);
+    }
   }
 
   // Success if either channel safely accepted the picks
@@ -449,7 +455,7 @@ export async function advanceWeekSafely(weekNumber?: number): Promise<{
   try {
     const res = await fetch('/api/admin/advance-week', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: getAdminAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ weekNumber })
     });
     if (!res.ok) throw new Error(`Server returned HTTP ${res.status}`);

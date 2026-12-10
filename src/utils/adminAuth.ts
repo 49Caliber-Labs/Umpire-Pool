@@ -64,3 +64,11 @@ export function verifyAdminPin(enteredPin: string): boolean {
   const configuredPin = getActiveAdminPin();
   return clean === configuredPin || clean === ADMIN_PIN;
 }
+
+export function getAdminAuthHeaders(extraHeaders?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extraHeaders || {}) };
+  if (isAdminPinUnlocked()) {
+    headers['X-Admin-Pin'] = getActiveAdminPin();
+  }
+  return headers;
+}

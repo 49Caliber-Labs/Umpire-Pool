@@ -706,14 +706,17 @@ export default function App() {
   // Player submitting their picks
   const handleSavePicks = useCallback((contenderName: string, pickedGames: Record<number, string>, tiebreaker: number | '', adminOverride = false) => {
     const timestamp = new Date().toISOString();
+    const isExplicitClear = Object.keys(pickedGames).length === 0 && tiebreaker === '';
     setAllPicks(prev => ({
       ...prev,
       [contenderName]: {
         contenderName,
-        picks: {
-          ...(prev[contenderName]?.picks || {}),
-          ...pickedGames
-        },
+        picks: isExplicitClear
+          ? {}
+          : {
+              ...(prev[contenderName]?.picks || {}),
+              ...pickedGames
+            },
         tiebreaker,
         submittedAt: timestamp
       }

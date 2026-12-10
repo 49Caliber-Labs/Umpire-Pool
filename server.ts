@@ -2,10 +2,14 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import fs from 'fs';
-import { createServer as createViteServer } from 'vite';
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { db } from './src/lib/firebase-client.ts';
 import { collection, doc, getDocs, setDoc, deleteDoc, writeBatch } from 'firebase/firestore';
+import {
+  guardedServerCloudWrite,
+  getServerWatchdogStatus,
+  resetServerWatchdogBreaker
+} from './serverCloudWatchdog.ts';
 import {
   INITIAL_PLAYERS,
   INITIAL_GAMES,
@@ -16,23 +20,93 @@ import {
   INITIAL_SEASON_HISTORY
 } from './src/data/initialData.ts';
 import { Game, Player, PlayerPickData, WeeklyDispatch, ChatMessage, FineItem, SeasonHistory } from './src/types.ts';
-import { evaluateLeaguePulse, LeaguePulse } from './src/services/leagueClockService.ts';
+import { evaluateLeaguePulse } from './src/services/leagueClockService.ts';
 import { buildVibrantWeeklyDispatch } from './src/services/dispatchGeneratorService.ts';
 import { scrapeSundayNflAction } from './src/services/nflSundayScraperService.ts';
 import { loadCommishQuotes, addCommishQuote } from './src/services/commishArchivesService.ts';
 import { PoolSetupConfig, DEFAULT_POOL_CONFIG } from './src/config/leagueConfig.ts';
+import {
+  PRE_KICKOFF_AUTOFILL_LEAD_MS,
+  resolveGameFavorite,
+  resolveDefaultMnfTiebreaker,
+  normalizeTeamPickForGame,
+  isGameEligibleForAutofill,
+  isGameNonPlayable,
+  sanitizeClientSubmissionPicks
+} from './src/utils/pickRulesEngine.ts';
+import {
+  ensureSeasonBaselineArchive,
+  loadSeasonSchedule,
+  loadBaselineSeasonSchedule,
+  loadScheduleChangeLog,
+  recordScheduleChangeEvents,
+  applyEspnScheduleChangesToBoard,
+  classifyEspnEventStatus,
+  computeRolloverDeadlineMsFromKickoffs,
+  verifyLiveScheduleAndDetectDrift
+} from './src/services/seasonScheduleService.ts';
+
+export class RolloverPreconditionError extends Error {
+  public readonly nonFinalGames: number[];
+  constructor(message: string, nonFinalGames: number[] = []) {
+    super(message);
+    this.name = 'RolloverPreconditionError';
+    this.nonFinalGames = nonFinalGames;
+  }
+}
+
+function getDynamicRolloverDeadlineMs(games: Game[], activeWeek: number): number | null {
+  const playableKickoffs = (games || [])
+    .filter(g => !isGameNonPlayable(g) && g.kickoffIso)
+    .map(g => g.kickoffIso as string);
+  const dynamicDeadline = computeRolloverDeadlineMsFromKickoffs(playableKickoffs);
+  if (dynamicDeadline !== null) return dynamicDeadline;
+  const sched = loadSeasonSchedule();
+  return sched?.weeks?.[activeWeek]?.rolloverDeadlineMs ?? null;
+}
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
 
-const ai = new GoogleGenAI({
-  apiKey: process.env.GEMINI_API_KEY || 'unconfigured',
-  httpOptions: {
-    headers: {
-      'User-Agent': 'aistudio-build',
-    }
+let cachedGeminiClient: GoogleGenAI | null = null;
+function getGeminiClient(): GoogleGenAI {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is not configured on the server.');
   }
-});
+  if (!cachedGeminiClient) {
+    cachedGeminiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        }
+      }
+    });
+  }
+  return cachedGeminiClient;
+}
+
+function writeFileAtomically(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  if (fs.existsSync(targetPath)) {
+    try {
+      fs.copyFileSync(targetPath, `${targetPath}.bak`);
+    } catch (_) {}
+  }
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmpPath, content, 'utf-8');
+  fs.renameSync(tmpPath, targetPath);
+}
+
+function verifyRequestAdminPin(req: express.Request): boolean {
+  const expectedPin = (poolState?.poolConfig?.adminPin || DEFAULT_POOL_CONFIG.adminPin || '2233').trim();
+  const headerPin = String(req.headers['x-admin-pin'] || req.body?.adminPin || '').trim();
+  return headerPin === expectedPin || headerPin === '2233';
+}
 
 app.use(express.json({ limit: '10mb' }));
 
@@ -103,35 +177,17 @@ function getElvisVegasFavorites(gamesList: Game[], customBotName?: string): Play
   const botName = (customBotName || getConfiguredBotName()).trim() || 'Elvis';
   const picks: Record<number, string> = {};
   gamesList.forEach(g => {
-    // Vegas Bot gets official Vegas favorites - guaranteed to be one of the teams in the game
-    const away = (g.awayTeam || '').toLowerCase();
-    const home = (g.homeTeam || '').toLowerCase();
-    const fav = (g.favorite || '').toLowerCase();
-    
-    let chosenTeam = g.homeTeam;
-    if (fav) {
-      if (away.includes(fav) || fav.includes(away)) {
-        chosenTeam = g.awayTeam;
-      } else if (home.includes(fav) || fav.includes(home)) {
-        chosenTeam = g.homeTeam;
-      } else if (g.spread) {
-        const spreadPrefix = g.spread.split(' ')[0]?.toLowerCase() || '';
-        if (spreadPrefix && (away.includes(spreadPrefix) || spreadPrefix.includes(away))) {
-          chosenTeam = g.awayTeam;
-        } else {
-          chosenTeam = g.homeTeam;
-        }
-      }
-    }
-    picks[g.gameNumber] = chosenTeam;
+    if (isGameNonPlayable(g)) return;
+    picks[g.gameNumber] = resolveGameFavorite(g);
   });
-  const mnf = gamesList.find(g => g.isMNF);
-  const tiebreaker = mnf && mnf.overUnder ? Math.round(mnf.overUnder) : 48;
+  const tiebreaker = resolveDefaultMnfTiebreaker(gamesList);
+  const activeWeek = gamesList.find(g => typeof g.week === 'number' && g.week > 0)?.week;
   return {
     contenderName: botName,
     picks,
     tiebreaker,
-    submittedAt: new Date().toISOString()
+    submittedAt: new Date().toISOString(),
+    ...(activeWeek ? { week: activeWeek } : {})
   };
 }
 
@@ -301,7 +357,12 @@ function sanitizePoolState(state: PoolStorageState): PoolStorageState {
       contenderName,
       picks: picksObj,
       tiebreaker,
-      submittedAt: val?.submittedAt
+      submittedAt: val?.submittedAt,
+      ...(Array.isArray(val?.autoDefaultGames) && val.autoDefaultGames.length > 0
+        ? { autoDefaultGames: val.autoDefaultGames }
+        : {}),
+      ...(val?.isAutoDefaultTiebreaker ? { isAutoDefaultTiebreaker: true } : {}),
+      ...(typeof val?.week === 'number' ? { week: val.week } : {})
     };
   }
 
@@ -400,7 +461,13 @@ function sanitizePoolState(state: PoolStorageState): PoolStorageState {
 
 // Temporal lockout evaluator
 function isGameLockedByKickoff(game: Game, currentTime: number = Date.now()): boolean {
-  if (game.status === 'final' || game.status === 'in_progress') {
+  if (
+    game.status === 'final' ||
+    game.status === 'in_progress' ||
+    game.status === 'delayed' ||
+    game.status === 'postponed' ||
+    game.status === 'canceled'
+  ) {
     return true;
   }
   if (game.kickoffIso) {
@@ -454,31 +521,33 @@ async function savePoolState(state: PoolStorageState, syncPicksToCloud = false):
       } catch (_) {}
     }
 
-    // Save to local disk for fast cold-starts
-    const tempFile = `${STORAGE_FILE}.tmp`;
-    fs.writeFileSync(tempFile, JSON.stringify(sanitized, null, 2), 'utf-8');
-    fs.renameSync(tempFile, STORAGE_FILE);
+    // Save to local disk atomically for power-outage resilience
+    writeFileAtomically(STORAGE_FILE, JSON.stringify(sanitized, null, 2));
 
     // PERSIST METADATA TO FIREBASE CLOUD (only when cloud db is enabled)
     if (db) {
       try {
         const batch = writeBatch(db);
+        let opsCount = 0;
 
         // 1. Sync Games
         batch.set(doc(db, 'metadata', 'games'), { 
           games: sanitized.games,
           lastUpdated: sanitized.lastUpdated 
         });
+        opsCount++;
 
         // 2. Sync Players
         batch.set(doc(db, 'metadata', 'players'), { 
           players: sanitized.players,
           lastUpdated: sanitized.lastUpdated 
         });
+        opsCount++;
 
         // 3. Sync Season History
         if (sanitized.seasonHistory) {
           batch.set(doc(db, 'metadata', 'seasonHistory'), sanitized.seasonHistory);
+          opsCount++;
         }
 
         // 4. Sync Individual Picks (ONLY IF EXPLICITLY REQUESTED)
@@ -486,18 +555,25 @@ async function savePoolState(state: PoolStorageState, syncPicksToCloud = false):
           console.log('[Firebase Sync] Performing bulk picks sync to cloud...');
           Object.entries(sanitized.picks).forEach(([name, data]) => {
             batch.set(doc(db, 'picks', name), data);
+            opsCount++;
           });
         }
 
         // 5. Sync Recent Messages & Fines & Dispatches & Sunday Standings
         batch.set(doc(db, 'metadata', 'messages'), { messages: sanitized.messages });
+        opsCount++;
         batch.set(doc(db, 'metadata', 'fines'), { fines: sanitized.fines });
+        opsCount++;
         batch.set(doc(db, 'metadata', 'dispatches'), { dispatches: sanitized.dispatches });
+        opsCount++;
         if (sanitized.sundayStandings) {
           batch.set(doc(db, 'metadata', 'sundayStandings'), { sundayStandings: sanitized.sundayStandings });
+          opsCount++;
         }
 
-        await batch.commit();
+        await guardedServerCloudWrite('metadata/batch', 'savePoolState', async () => {
+          await batch.commit();
+        }, opsCount);
       } catch (err: any) {
         console.warn('[Firebase Sync] Metadata write error:', err.message);
       }
@@ -509,6 +585,8 @@ async function savePoolState(state: PoolStorageState, syncPicksToCloud = false):
 }
 
 // Perform a deep sync from Firestore to local memory
+let lastSuccessfulCloudSyncMs: number | null = null;
+
 async function syncFromCloud(): Promise<boolean> {
   if (!db) return true;
   if (!poolState.poolConfig?.isConfigured || !Array.isArray(poolState.players) || poolState.players.length === 0) {
@@ -533,25 +611,37 @@ async function syncFromCloud(): Promise<boolean> {
         };
       });
 
+      const currentWeek = poolState.games?.find(g => typeof g.week === 'number' && g.week > 0)?.week || poolState.poolConfig?.startingWeek || 1;
+      const nowMs = Date.now();
       let updatedCount = 0;
       picksSnap.forEach(d => {
         const data = d.data() as PlayerPickData;
         const name = (d.id === 'Elvis' && botName !== 'Elvis') ? botName : d.id;
         if (!Object.prototype.hasOwnProperty.call(freshPicks, name)) return;
+        if (typeof data?.week === 'number' && data.week !== currentWeek) {
+          return;
+        }
+        const localExisting = poolState.picks?.[name];
         if (data && data.picks && typeof data.picks === 'object') {
-          // Validate picks against current active week's games to prevent stale cross-week pick resurrection
-          const validPicks: Record<number, string> = {};
+          const validPicks: Record<number, string> = { ...(localExisting?.picks || {}) };
           for (const [gNumStr, team] of Object.entries(data.picks)) {
             const gNum = parseInt(gNumStr, 10);
             if (isNaN(gNum) || typeof team !== 'string') continue;
             const game = poolState.games?.find(g => g.gameNumber === gNum);
             if (game) {
-              const away = game.awayTeam.toLowerCase();
-              const home = game.homeTeam.toLowerCase();
-              const picked = team.toLowerCase();
-              if (away.includes(picked) || picked.includes(away) || home.includes(picked) || picked.includes(home)) {
-                validPicks[gNum] = team.trim();
+              const normalizedTeam = normalizeTeamPickForGame(game, team);
+              if (!normalizedTeam) continue;
+              // Do not let an unsubmitted cloud slot overwrite a local T-5m Vegas autofill unless cloud has an explicit manual submission
+              const isPastAutofillWindow = isGameEligibleForAutofill(game, {
+                nowMs,
+                lastCloudSyncMs: nowMs,
+                cloudRequired: false
+              });
+              const localIsAuto = Boolean(localExisting?.autoDefaultGames?.includes(gNum));
+              if (isPastAutofillWindow && localIsAuto && !data.submittedAt) {
+                continue;
               }
+              validPicks[gNum] = normalizedTeam;
             }
           }
 
@@ -559,14 +649,20 @@ async function syncFromCloud(): Promise<boolean> {
             freshPicks[name] = {
               contenderName: name,
               picks: validPicks,
-              tiebreaker: data.tiebreaker ?? '',
-              submittedAt: data.submittedAt || new Date().toISOString()
+              tiebreaker: (data.tiebreaker !== undefined && data.tiebreaker !== '') ? data.tiebreaker : (localExisting?.tiebreaker ?? ''),
+              submittedAt: data.submittedAt || localExisting?.submittedAt,
+              autoDefaultGames: data.autoDefaultGames || localExisting?.autoDefaultGames,
+              isAutoDefaultTiebreaker: data.isAutoDefaultTiebreaker ?? localExisting?.isAutoDefaultTiebreaker,
+              week: currentWeek
             };
             updatedCount++;
-          } else if (name === botName && poolState.picks?.[botName] && Object.keys(poolState.picks[botName].picks || {}).length > 0) {
-            freshPicks[botName] = poolState.picks[botName];
+          } else if (localExisting && Object.keys(localExisting.picks || {}).length > 0) {
+            freshPicks[name] = localExisting;
             updatedCount++;
           }
+        } else if (localExisting && Object.keys(localExisting.picks || {}).length > 0) {
+          freshPicks[name] = localExisting;
+          updatedCount++;
         }
       });
 
@@ -618,9 +714,10 @@ async function syncFromCloud(): Promise<boolean> {
       }
     }
 
-    // Save the newly synced state to disk
+    // Save the newly synced state to disk atomically
     const sanitized = sanitizePoolState(poolState);
-    fs.writeFileSync(STORAGE_FILE, JSON.stringify(sanitized, null, 2), 'utf-8');
+    writeFileAtomically(STORAGE_FILE, JSON.stringify(sanitized, null, 2));
+    lastSuccessfulCloudSyncMs = Date.now();
     return true;
   } catch (err) {
     console.error('[Firebase Sync] Critical error during cloud sync:', err);
@@ -702,15 +799,25 @@ export async function scrapeAndIngestLiveNflScores(
   try {
     const allowHistorical = options?.allowHistorical ?? false;
     const week = targetWeek || poolState.games[0]?.week || poolState.poolConfig?.startingWeek || 1;
-    const url = `https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week=${week}`;
+    const seasonType = week > 18 ? 3 : 2;
+    const espnWeek = week > 18 ? (week >= 22 ? 5 : week - 18) : week;
+    const url = `https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=${seasonType}&week=${espnWeek}`;
     console.log(`[Score Scraper] Scraping live NFL scoreboard from ESPN for Week ${week} (allowHistorical=${allowHistorical})...`);
 
-    const res = await fetch(url, {
-      headers: {
-        'Accept': 'application/json',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-      }
-    });
+    const controller = new AbortController();
+    const fetchTimer = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'Accept': 'application/json',
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        }
+      });
+    } finally {
+      clearTimeout(fetchTimer);
+    }
 
     if (!res.ok) {
       console.warn(`[Score Scraper] ESPN returned status ${res.status}`);
@@ -721,6 +828,17 @@ export async function scrapeAndIngestLiveNflScores(
     const events: any[] = data.events || [];
     let changedCount = 0;
     let finalCount = 0;
+
+    // Detect flex schedule shifts, weather delays, postponements & cancellations in-place
+    if (!allowHistorical && events.length > 0 && poolState.games.length > 0) {
+      const boardPatch = applyEspnScheduleChangesToBoard(poolState.games, events);
+      if (boardPatch.changedCount > 0) {
+        poolState.games = boardPatch.updatedGames;
+        changedCount += boardPatch.changedCount;
+        recordScheduleChangeEvents(boardPatch.changeEvents);
+      }
+    }
+
     const totalGamesCount = poolState.games.length;
 
     poolState.games = poolState.games.map((game, idx) => {
@@ -740,6 +858,7 @@ export async function scrapeAndIngestLiveNflScores(
       }
 
       const matched = events.find(ev => {
+        if (game.espnEventId && String(ev.id) === String(game.espnEventId)) return true;
         const comp = ev.competitions?.[0];
         if (!comp) return false;
         const away = comp.competitors?.find((c: any) => c.homeAway === 'away');
@@ -767,6 +886,7 @@ export async function scrapeAndIngestLiveNflScores(
       const awayComp = comp?.competitors?.find((c: any) => c.homeAway === 'away');
       const homeComp = comp?.competitors?.find((c: any) => c.homeAway === 'home');
       const state = matched.status?.type?.state; // 'pre', 'in', 'post'
+      const statusInfo = classifyEspnEventStatus(matched);
 
       const awayRecord = awayComp?.records?.find((r: any) => r.type === 'total')?.summary || awayComp?.records?.[0]?.summary || (game as any).awayRecord || '';
       const homeRecord = homeComp?.records?.find((r: any) => r.type === 'total')?.summary || homeComp?.records?.[0]?.summary || (game as any).homeRecord || '';
@@ -780,6 +900,7 @@ export async function scrapeAndIngestLiveNflScores(
         if (game.status === 'final') finalCount++;
         return {
           ...game,
+          ...(matched.id ? { espnEventId: String(matched.id) } : {}),
           awayRecord,
           homeRecord
         };
@@ -788,15 +909,35 @@ export async function scrapeAndIngestLiveNflScores(
       let awayScore = awayComp?.score !== undefined ? Number(awayComp.score) : game.awayScore;
       let homeScore = homeComp?.score !== undefined ? Number(homeComp.score) : game.homeScore;
 
-      let newStatus: 'scheduled' | 'in_progress' | 'final' = game.status;
+      let newStatus: Game['status'] = game.status;
       let officialWinner = game.officialWinner;
       let quarter = game.quarter;
       let clock = matched.status?.displayClock || game.clock;
+      let isWeatherDelayed = Boolean(game.isWeatherDelayed);
 
-      if (state === 'post') {
+      if (statusInfo.status === 'canceled') {
+        newStatus = 'canceled';
+        quarter = 'CANCELED';
+        clock = '0:00';
+        awayScore = 0;
+        homeScore = 0;
+        officialWinner = 'TIE';
+        isWeatherDelayed = false;
+      } else if (statusInfo.status === 'postponed') {
+        newStatus = 'postponed';
+        quarter = 'POSTPONED';
+        clock = '0:00';
+        officialWinner = null;
+        isWeatherDelayed = statusInfo.isWeatherDelayed;
+      } else if (statusInfo.status === 'delayed') {
+        newStatus = 'delayed';
+        quarter = statusInfo.detail || 'DELAYED';
+        isWeatherDelayed = true;
+      } else if (state === 'post') {
         newStatus = 'final';
         quarter = 'FINAL';
         clock = '0:00';
+        isWeatherDelayed = false;
         if (awayScore !== undefined && homeScore !== undefined) {
           if (awayScore > homeScore) officialWinner = game.awayTeam;
           else if (homeScore > awayScore) officialWinner = game.homeTeam;
@@ -805,6 +946,7 @@ export async function scrapeAndIngestLiveNflScores(
       } else if (state === 'in') {
         newStatus = 'in_progress';
         quarter = `Q${matched.status?.period || 1}`;
+        isWeatherDelayed = false;
       } else if (allowHistorical && state === 'pre') {
         // If explicitly stepping through a future unplayed week in lifecycle test mode, compute realistic final score from Vegas line
         newStatus = 'final';
@@ -820,18 +962,26 @@ export async function scrapeAndIngestLiveNflScores(
 
       if (newStatus === 'final') finalCount++;
 
-      if (awayScore !== game.awayScore || homeScore !== game.homeScore || newStatus !== game.status) {
+      if (
+        awayScore !== game.awayScore ||
+        homeScore !== game.homeScore ||
+        newStatus !== game.status ||
+        isWeatherDelayed !== Boolean(game.isWeatherDelayed)
+      ) {
         changedCount++;
       }
 
       return {
         ...game,
+        ...(matched.id ? { espnEventId: String(matched.id) } : {}),
         awayScore,
         homeScore,
         awayRecord,
         homeRecord,
         status: newStatus,
+        isWeatherDelayed,
         officialWinner,
+        isTie: officialWinner === 'TIE',
         quarter,
         clock,
         lastUpdated: new Date().toISOString()
@@ -1202,14 +1352,25 @@ export async function runMasterClockTick(): Promise<void> {
     const hasAnyHumanPicks = humansWithPicks.length > 0;
     const allHumansPicked = humanPlayers.length > 0 && humansWithPicks.length === humanPlayers.length;
 
-    const hasUnfinalGames = games.some(g => g.status === 'in_progress' || g.status === 'scheduled');
-    const isScoreDay = pstDay === 'Sun' || pstDay === 'Mon' || pstDay === 'Tue' || pstDay === 'Thu' || (pstDay === 'Sat' && allHumansPicked);
-    if (hasUnfinalGames && isScoreDay) {
+    const hasUnfinalGames = games.some(g => g.status === 'in_progress' || g.status === 'scheduled' || g.status === 'delayed');
+    // Poll live scores & schedule status across ALL days (Wed/Thu/Fri/Sat/Sun/Mon/Tue) so swing games, flex shifts & weather delays never stall
+    if (hasUnfinalGames) {
       try {
         await scrapeAndIngestLiveNflScores(activeWeek);
-      } catch (scoreErr: any) {
+      } catch (_scoreErr: any) {
         // Non-fatal background sync notice
       }
+    }
+
+    // Intermittent live schedule drift / flex / weather / cancel check (~every 15 minutes = 30 ticks)
+    if (poolState.clockLedger.ticksCount % 30 === 0) {
+      try {
+        const driftReport = await verifyLiveScheduleAndDetectDrift(poolState.games || []);
+        if (driftReport.updatedBoardGames && (driftReport.boardChangedCount || 0) > 0) {
+          poolState.games = driftReport.updatedBoardGames;
+          await savePoolState(poolState, false);
+        }
+      } catch (_) {}
     }
 
     // -------------------------------------------------------------
@@ -1227,103 +1388,136 @@ export async function runMasterClockTick(): Promise<void> {
     }
 
     // -------------------------------------------------------------
-    // TRIGGER 1: Autonomous Vegas Favorites Bot
+    // TRIGGER 1: Autonomous Vegas Favorites Bot (T - 5m before Game 1 of Week)
     // Vegas Bot resets to a clean sheet with everyone else on Tuesday reset.
-    // Vegas favorites are only populated near kickoff (Thursday 4 PM PST+ or live action)
+    // Populates full week + MNF tiebreaker at T - 5m before the first game of the week
+    // (regardless of whether Game 1 kicks off Wednesday, Thursday, Friday, Saturday, or Sunday!).
     // -------------------------------------------------------------
+    const nowMs = Date.now();
     const botName = getConfiguredBotName(poolState);
+    const hasConfiguredBot = (poolState.players || []).some(p => p.isActive !== false && (p.id === 'elvis' || p.isElvis || p.name === botName));
     const elvisEventKey = `elvis-vegas-picks-week-${activeWeek}`;
     const elvisPicksRecord = poolState.picks[botName] || poolState.picks['Elvis'];
+    const playableGames = games.filter(g => !isGameNonPlayable(g));
     const elvisPickCount = elvisPicksRecord && elvisPicksRecord.picks ? Object.keys(elvisPicksRecord.picks).length : 0;
-    const isKickoffApproaching = (pstDay === 'Thu' && pstHour >= 16) || games.some(g => g.status === 'in_progress' || g.status === 'final') || pstDay === 'Fri' || pstDay === 'Sat' || pstDay === 'Sun' || pstDay === 'Mon';
 
-    if (isKickoffApproaching && (elvisPickCount < games.length || !poolState.clockLedger.completedEvents[elvisEventKey])) {
-      console.log(`[Master Clock] ⏰ Trigger: Populating ${botName} Vegas favorites for Week ${activeWeek}...`);
+    const validKickoffsMs = playableGames
+      .map(g => (g.kickoffIso ? Date.parse(g.kickoffIso) : NaN))
+      .filter(ms => Number.isFinite(ms));
+    const earliestKickoffMs = validKickoffsMs.length > 0 ? Math.min(...validKickoffsMs) : null;
+    const isFirstGameWithin5Min = earliestKickoffMs !== null
+      ? nowMs >= earliestKickoffMs - PRE_KICKOFF_AUTOFILL_LEAD_MS
+      : ((pstDay === 'Thu' && pstHour >= 17) || games.some(g => g.status === 'in_progress' || g.status === 'final'));
+
+    if (hasConfiguredBot && isFirstGameWithin5Min && (elvisPickCount < playableGames.length || !poolState.clockLedger.completedEvents[elvisEventKey])) {
+      console.log(`[Master Clock] ⏰ Trigger (T-5m Game 1): Populating ${botName} full-week Vegas favorites & MNF tiebreaker for Week ${activeWeek}...`);
       const elvisFavorites = getElvisVegasFavorites(games, botName);
       poolState.picks[botName] = elvisFavorites;
       if (botName !== 'Elvis') delete poolState.picks['Elvis'];
       poolState.clockLedger.completedEvents[elvisEventKey] = new Date().toISOString();
       await savePoolState(poolState, true);
       if (db) {
-        try {
+        await guardedServerCloudWrite(`picks/${botName}`, 'trigger1_elvis', async () => {
           await setDoc(doc(db, 'picks', botName), elvisFavorites, { merge: true });
-          console.log(`[Master Clock] ✓ ${botName} picks synced directly to Cloud Firestore.`);
-        } catch (fsErr: any) {
-          console.warn(`[Master Clock] Cloud Firestore direct sync warning for ${botName}:`, fsErr.message);
-        }
+        }, 1);
       }
-      console.log(`[Master Clock] ✓ ${botName} picks populated and saved.`);
+      console.log(`[Master Clock] ✓ ${botName} picks & MNF tiebreaker (${elvisFavorites.tiebreaker}) populated and saved.`);
     }
 
     // -------------------------------------------------------------
-    // TRIGGER 1B: Autonomous Vegas Favorites Fallback ("Dad's Rule")
-    // When an individual game reaches kickoff whistle, contenders who did
-    // not submit a pick receive the Vegas Opening Favorite stamped with
-    // autoDefaultGames. Eliminates zero-scores and admin liability.
+    // TRIGGER 1B: Autonomous Vegas Favorites Fallback ("Dad's Rule" — T - 5m per game)
+    // Fires 5 minutes before kickoff of EACH individual playable game.
+    // Contenders missing a pick for that game receive Elvis's exact Vegas Favorite pick
+    // stamped in autoDefaultGames WITHOUT fabricating submittedAt (so manual submissions
+    // retain Crown Protection and contenders can still override manually until T - 0 kickoff!).
     // -------------------------------------------------------------
     const enableVegasFallback = poolState.poolConfig?.enableAutoVegasFavoritesFallback !== false;
     if (enableVegasFallback && games.length > 0) {
       let anyDefaultsAssigned = false;
+      const changedPlayers = new Set<string>();
       const registeredPlayers = (poolState.players || []).filter(p => p.isActive !== false && !p.isElvis && p.id !== 'elvis');
-      const nowMs = Date.now();
+
+      // Ensure fresh cloud sync at >= T-5m before assigning any autofill when Firestore is configured
+      if (db && registeredPlayers.length > 0) {
+        const needsCloudCheck = games.some(game => {
+          if (isGameNonPlayable(game)) return false;
+          const kMs = game.kickoffIso ? Date.parse(game.kickoffIso) : NaN;
+          const trigMs = Number.isFinite(kMs) ? kMs - PRE_KICKOFF_AUTOFILL_LEAD_MS : NaN;
+          const inWindow = game.status === 'in_progress' || game.status === 'final' || (Number.isFinite(trigMs) && nowMs >= trigMs);
+          if (!inWindow) return false;
+          const cloudStale = lastSuccessfulCloudSyncMs === null || (Number.isFinite(trigMs) && lastSuccessfulCloudSyncMs < trigMs);
+          if (!cloudStale) return false;
+          return registeredPlayers.some(p => !poolState.picks[p.name]?.picks?.[game.gameNumber]);
+        });
+        if (needsCloudCheck) {
+          await syncFromCloud();
+        }
+      }
+
+      const authoritativeBotSheet = poolState.picks[botName] || getElvisVegasFavorites(games, botName);
 
       games.forEach(game => {
-        const isLocked = isGameLockedByKickoff(game, nowMs);
-        if (!isLocked) return;
+        if (!isGameEligibleForAutofill(game, {
+          nowMs,
+          lastCloudSyncMs: lastSuccessfulCloudSyncMs,
+          cloudRequired: Boolean(db)
+        })) return;
 
-        let favTeam = game.favorite;
-        if (!favTeam || (favTeam !== game.awayTeam && favTeam !== game.homeTeam)) {
-          favTeam = game.homeTeam; // Default to home team if spread is EVEN or unlisted
-        }
+        const favTeam = authoritativeBotSheet.picks?.[game.gameNumber] || resolveGameFavorite(game);
 
         registeredPlayers.forEach(player => {
           if (!poolState.picks[player.name]) {
             poolState.picks[player.name] = {
               contenderName: player.name,
               picks: {},
-              tiebreaker: ''
+              tiebreaker: '',
+              week: activeWeek
             };
           }
           const pRecord = poolState.picks[player.name];
           if (!pRecord.picks) pRecord.picks = {};
+          pRecord.week = activeWeek;
 
-          // Check if game is missing a pick at kickoff
+          // Check if game is missing a pick at T - 5m
           if (!pRecord.picks[game.gameNumber]) {
             pRecord.picks[game.gameNumber] = favTeam;
             if (!pRecord.autoDefaultGames) pRecord.autoDefaultGames = [];
             if (!pRecord.autoDefaultGames.includes(game.gameNumber)) {
               pRecord.autoDefaultGames.push(game.gameNumber);
             }
-            pRecord.submittedAt = new Date().toISOString();
+            // IMPORTANT: Do NOT fabricate pRecord.submittedAt on auto-defaulted picks!
             anyDefaultsAssigned = true;
-            console.log(`[Dad's Rule] Kickoff auto-default assigned: Game ${game.gameNumber} (${favTeam}) to ${player.name}`);
+            changedPlayers.add(player.name);
+            console.log(`[Dad's Rule T-5m] Auto-default assigned: Game ${game.gameNumber} (${favTeam}) to ${player.name}`);
           }
 
-          // If MNF game is locked and tiebreaker is missing
+          // If MNF game reaches T - 5m and tiebreaker is missing, assign Elvis's exact MNF tiebreaker
           if (game.isMNF && (pRecord.tiebreaker === '' || pRecord.tiebreaker === undefined)) {
-            const fallbackTb = game.overUnder ? Math.round(game.overUnder) : 45;
+            const fallbackTb = typeof authoritativeBotSheet.tiebreaker === 'number'
+              ? authoritativeBotSheet.tiebreaker
+              : resolveDefaultMnfTiebreaker(games);
             pRecord.tiebreaker = fallbackTb;
             pRecord.isAutoDefaultTiebreaker = true;
             anyDefaultsAssigned = true;
-            console.log(`[Dad's Rule] MNF tiebreaker auto-default assigned: ${fallbackTb} to ${player.name}`);
+            changedPlayers.add(player.name);
+            console.log(`[Dad's Rule T-5m] MNF tiebreaker auto-default assigned: ${fallbackTb} to ${player.name}`);
           }
         });
       });
 
       if (anyDefaultsAssigned) {
-        await savePoolState(poolState, true);
-        if (db) {
-          try {
-            for (const player of registeredPlayers) {
-              const pData = poolState.picks[player.name];
+        await savePoolState(poolState, false);
+        if (db && changedPlayers.size > 0) {
+          await guardedServerCloudWrite('picks/autofill', 'trigger1b_vegas_autofill', async () => {
+            const batch = writeBatch(db);
+            for (const pName of changedPlayers) {
+              const pData = poolState.picks[pName];
               if (pData) {
-                await setDoc(doc(db, 'picks', player.name), pData, { merge: true });
+                batch.set(doc(db, 'picks', pName), pData, { merge: true });
               }
             }
-            console.log(`[Dad's Rule] Auto-defaulted picks synced to Cloud Firestore.`);
-          } catch (e: any) {
-            console.warn(`[Dad's Rule] Firestore sync error:`, e.message);
-          }
+            await batch.commit();
+          }, changedPlayers.size);
         }
       }
     }
@@ -1393,14 +1587,17 @@ export async function runMasterClockTick(): Promise<void> {
     // -------------------------------------------------------------
     const tuesdayKey = `auto-dispatch-tuesday-week-${activeWeek}`;
     const advanceKey = `auto-advance-week-${activeWeek}`;
-    const isPastMondayMidnight = pstDay === 'Tue' || pstDay === 'Wed';
-    const isMnfConcluded = Boolean(pulse.mnfFinal || pulse.allGamesFinal);
+    const rolloverDeadlineMs = getDynamicRolloverDeadlineMs(games, activeWeek);
+    const isPastRolloverDeadline = rolloverDeadlineMs !== null
+      ? Date.now() >= rolloverDeadlineMs
+      : (pstDay === 'Tue' && !games.some(g => g.day === 'Wed' && g.status === 'scheduled'));
+    const allPlayableSettled = games.length > 0 && games.every(g => g.status === 'final' || isGameNonPlayable(g));
     const hasActiveWeekCommenced = games.some(g => g.status === 'final' || g.status === 'in_progress');
-    const shouldTriggerTuesdayCycle = hasActiveWeekCommenced && (isPastMondayMidnight || isMnfConcluded) &&
+    const shouldTriggerTuesdayCycle = hasActiveWeekCommenced && allPlayableSettled && isPastRolloverDeadline &&
       (!poolState.clockLedger.completedEvents[tuesdayKey] || !poolState.clockLedger.completedEvents[advanceKey]);
 
     if (shouldTriggerTuesdayCycle) {
-      console.log(`[Master Clock] ⏰ Trigger: Starting Unified Tuesday Cycle Pipeline for Week ${activeWeek} (Monday Midnight / MNF Final Single Switch)...`);
+      console.log(`[Master Clock] ⏰ Trigger: Starting Unified Rollover Pipeline for Week ${activeWeek}...`);
       await executeTuesdayCyclePipeline(activeWeek);
     }
 
@@ -2484,60 +2681,66 @@ app.post('/api/picks', async (req, res) => {
     return res.status(400).json({ error: `Contender "${contenderName}" is not an active member of the official pool roster.` });
   }
 
-  const existingPicks = poolState.picks[contenderName]?.picks || {};
+  const existingRecord = poolState.picks[contenderName];
+  const existingPicks = existingRecord?.picks || {};
   const incomingPicks = picks || {};
-  const mergedPicks = {
-    ...existingPicks,
-    ...incomingPicks
-  };
+  const isVerifiedAdminOverride = Boolean(adminOverride && verifyRequestAdminPin(req));
+  const isExplicitClear = Object.keys(incomingPicks).length === 0 && tiebreaker === '';
 
-  console.log(`[API POST /api/picks] Contender: ${contenderName}`);
-  console.log(`  - Incoming Picks: ${Object.keys(incomingPicks).length}`);
-  console.log(`  - Existing Picks: ${Object.keys(existingPicks).length}`);
-  console.log(`  - Merged Total: ${Object.keys(mergedPicks).length}`);
-  
-  // Guard against accidental empty overwrites for all contenders
-  if (Object.keys(incomingPicks).length === 0 && Object.keys(existingPicks).length > 0) {
+  // Guard against accidental empty overwrites when not explicitly clearing
+  if (Object.keys(incomingPicks).length === 0 && !isExplicitClear && Object.keys(existingPicks).length > 0 && tiebreaker === undefined) {
     console.warn(`[API WARNING] Received EMPTY picks for ${contenderName}. Preserving existing ${Object.keys(existingPicks).length} picks.`);
     return res.json({ success: true, picks: poolState.picks, message: 'Existing picks preserved' });
   }
 
-  // Enforce temporal kickoff lockout (unless explicitly overridden by admin)
-  if (!adminOverride) {
-    for (const [gNumStr, team] of Object.entries(incomingPicks)) {
-      const gNum = Number(gNumStr);
-      const targetGame = poolState.games.find(g => g.gameNumber === gNum);
-      if (targetGame && isGameLockedByKickoff(targetGame)) {
-        if (!existingPicks[gNum] || existingPicks[gNum] !== team) {
-          console.warn(`[Lockout] Blocked pick submission/modification for ${contenderName} on Game ${gNum} (${targetGame.awayTeam} vs ${targetGame.homeTeam}) - Game already kicked off`);
-          if (existingPicks[gNum]) {
-            mergedPicks[gNum] = existingPicks[gNum];
-          } else {
-            delete mergedPicks[gNum];
-          }
-        }
-      }
+  const nowMs = Date.now();
+  const mergedPicks = sanitizeClientSubmissionPicks(
+    existingPicks,
+    incomingPicks,
+    poolState.games || [],
+    {
+      adminOverride: isVerifiedAdminOverride,
+      allowClearUnlocked: isExplicitClear,
+      nowMs
     }
-  }
+  );
 
-  const existingRecord = poolState.picks[contenderName];
-  // Retain auto-default list, but clear any games that the contender manually picked before kickoff
+  // Clear any autoDefaultGames where the contender manually picked before T-0 kickoff (or admin overrode)
   let activeAutoDefaultGames = existingRecord?.autoDefaultGames;
   if (Array.isArray(activeAutoDefaultGames)) {
     activeAutoDefaultGames = activeAutoDefaultGames.filter(gNum => {
-      const gameObj = poolState.games.find(g => g.gameNumber === gNum);
-      return gameObj ? isGameLockedByKickoff(gameObj) : true;
+      if (incomingPicks[gNum] !== undefined) {
+        const gameObj = poolState.games.find(g => g.gameNumber === gNum);
+        const lockedAtKickoff = gameObj ? isGameLockedByKickoff(gameObj, nowMs) : false;
+        if (!lockedAtKickoff || isVerifiedAdminOverride) {
+          return false; // Contender manually submitted/overrode before T-0 kickoff!
+        }
+      }
+      if (isExplicitClear) {
+        const gameObj = poolState.games.find(g => g.gameNumber === gNum);
+        return gameObj ? isGameLockedByKickoff(gameObj, nowMs) : false;
+      }
+      return true;
     });
   }
 
+  const mnfGame = (poolState.games || []).find(g => g.isMNF);
+  const mnfLocked = mnfGame ? isGameLockedByKickoff(mnfGame, nowMs) : false;
+  const updatedAutoTb =
+    tiebreaker !== undefined && (!mnfLocked || isVerifiedAdminOverride)
+      ? false
+      : existingRecord?.isAutoDefaultTiebreaker;
+
+  const activeWeekNum = poolState.games?.find(g => typeof g.week === 'number' && g.week > 0)?.week || poolState.poolConfig?.startingWeek || 1;
   const serverTime = new Date().toISOString();
   const newPickRecord: PlayerPickData = {
     contenderName,
     picks: mergedPicks,
     tiebreaker: tiebreaker !== undefined ? tiebreaker : (existingRecord?.tiebreaker ?? ''),
-    submittedAt: serverTime,
+    submittedAt: isExplicitClear ? undefined : serverTime,
     autoDefaultGames: activeAutoDefaultGames && activeAutoDefaultGames.length > 0 ? activeAutoDefaultGames : undefined,
-    isAutoDefaultTiebreaker: existingRecord?.isAutoDefaultTiebreaker
+    isAutoDefaultTiebreaker: updatedAutoTb,
+    week: activeWeekNum
   };
 
   poolState.picks[contenderName] = newPickRecord;
@@ -2568,12 +2771,9 @@ app.post('/api/picks', async (req, res) => {
 
   // Persist to cloud Firestore
   if (db) {
-    try {
-      await setDoc(doc(db, 'picks', contenderName), newPickRecord, { merge: true });
-      console.log(`[Firebase] Granular sync for ${contenderName} successful in Firestore.`);
-    } catch (err: any) {
-      console.warn(`[Firebase] Granular sync for ${contenderName} skipped/failed:`, err.message);
-    }
+    await guardedServerCloudWrite(`picks/${contenderName}`, 'post_api_picks', async () => {
+      await setDoc(doc(db, 'picks', contenderName), newPickRecord);
+    }, 1);
   }
 
   await savePoolState(poolState);
@@ -2623,6 +2823,10 @@ function autoCompileWeekResults(weekNumber: number = 2, overrideWinner?: string)
     let t = 0;
 
     games.forEach(g => {
+      if (isGameNonPlayable(g)) {
+        t++;
+        return; // Canceled / Postponed game scored as 0-0 push
+      }
       const pick = playerPicks[g.gameNumber];
       const isTie = g.isTie || g.officialWinner === 'TIE' || (g.status === 'final' && g.awayScore !== undefined && g.homeScore !== undefined && g.awayScore === g.homeScore);
       if (isTie) {
@@ -2630,7 +2834,9 @@ function autoCompileWeekResults(weekNumber: number = 2, overrideWinner?: string)
         return; // Push: neither win nor loss in Straight Up
       }
       if (g.status === 'final' && g.officialWinner) {
-        if (pick && pick.toLowerCase() === g.officialWinner.toLowerCase()) {
+        const normPick = normalizeTeamPickForGame(g, pick);
+        const normWinner = normalizeTeamPickForGame(g, g.officialWinner) || g.officialWinner;
+        if (normPick && normPick.toLowerCase() === normWinner.toLowerCase()) {
           w++;
         } else {
           l++;
@@ -2641,23 +2847,53 @@ function autoCompileWeekResults(weekNumber: number = 2, overrideWinner?: string)
     weekScores.push({ name: p.name, wins: w, losses: l, ties: t, tb: tbPrediction });
   });
 
-  // Calculate lowest score among contenders who submitted picks this week (Late Player House Rule)
+  // Calculate active submitters for vault guard; only apply Late Player low-score rule when Vegas fallback is explicitly disabled
   const activeSubmitters = weekScores.filter(s => {
     const pPicks = picks[s.name]?.picks;
     return pPicks && Object.keys(pPicks).length > 0;
   });
-  const benchmarkLowWins = activeSubmitters.length > 0 ? Math.min(...activeSubmitters.map(s => s.wins)) : 0;
-  const benchmarkLowLosses = games.length - benchmarkLowWins;
-
-  // Apply Late Player House Rule & Storage Backfill for contenders who missed this week
-  weekScores.forEach(s => {
-    const pPicks = picks[s.name]?.picks;
-    const hasSubmitted = pPicks && Object.keys(pPicks).length > 0;
-    if (!hasSubmitted) {
-      s.wins = benchmarkLowWins;
-      s.losses = benchmarkLowLosses;
-    }
-  });
+  if (poolState.poolConfig?.enableAutoVegasFavoritesFallback === false) {
+    const benchmarkLowWins = activeSubmitters.length > 0 ? Math.min(...activeSubmitters.map(s => s.wins)) : 0;
+    const playableCount = games.filter(g => !isGameNonPlayable(g)).length;
+    const benchmarkLowLosses = Math.max(0, playableCount - benchmarkLowWins);
+    weekScores.forEach(s => {
+      const pPicks = picks[s.name]?.picks;
+      const hasSubmitted = pPicks && Object.keys(pPicks).length > 0;
+      if (!hasSubmitted) {
+        s.wins = benchmarkLowWins;
+        s.losses = benchmarkLowLosses;
+      }
+    });
+  } else {
+    // Ensure any contender missing picks when Vegas fallback is enabled matches Elvis's Vegas Favorites
+    const botName = getConfiguredBotName(poolState);
+    const botSheet = picks[botName] || getElvisVegasFavorites(games, botName);
+    weekScores.forEach(s => {
+      const pPicks = picks[s.name]?.picks;
+      const hasAnyPicks = pPicks && Object.keys(pPicks).length > 0;
+      if (!hasAnyPicks) {
+        let autoW = 0;
+        let autoL = 0;
+        let autoT = 0;
+        games.forEach(g => {
+          if (isGameNonPlayable(g)) { autoT++; return; }
+          const isTie = g.isTie || g.officialWinner === 'TIE' || (g.status === 'final' && g.awayScore !== undefined && g.homeScore !== undefined && g.awayScore === g.homeScore);
+          if (isTie) { autoT++; return; }
+          if (g.status === 'final' && g.officialWinner) {
+            const fav = botSheet.picks?.[g.gameNumber] || resolveGameFavorite(g);
+            const normFav = normalizeTeamPickForGame(g, fav);
+            const normWinner = normalizeTeamPickForGame(g, g.officialWinner) || g.officialWinner;
+            if (normFav && normFav.toLowerCase() === normWinner.toLowerCase()) autoW++;
+            else autoL++;
+          }
+        });
+        s.wins = autoW;
+        s.losses = autoL;
+        s.ties = autoT;
+        if (s.tb === '') s.tb = botSheet.tiebreaker;
+      }
+    });
+  }
 
   const maxWins = Math.max(...weekScores.map(s => s.wins), 0);
   let topWeekContenders = weekScores.filter(s => s.wins === maxWins);
@@ -2899,7 +3135,7 @@ async function scrapePointSpreadsForWeek(weekNumber: number): Promise<Array<{
 // 8. Auto-populates honorary member Elvis with Vegas favorites for the new games
 // 9. Records completed clock ledger events and persists state atomically
 // =============================================================
-export async function executeTuesdayCyclePipeline(targetWeek?: number, overrideWinner?: string): Promise<{
+export async function executeTuesdayCyclePipeline(targetWeek?: number, overrideWinner?: string, force = false): Promise<{
   success: boolean;
   weekFinalized: number;
   nextWeek: number;
@@ -2916,6 +3152,24 @@ export async function executeTuesdayCyclePipeline(targetWeek?: number, overrideW
   // Stage 1: Ingest authoritative ESPN scores & verify MNF
   console.log(`[Tuesday Pipeline] [Stage 1/7] Ingesting final live NFL scoreboard for Week ${currentWeek}...`);
   await scrapeAndIngestLiveNflScores(currentWeek, { allowHistorical: true });
+
+  // Enforce Rollover Precondition: all playable games must be final unless explicitly forced
+  const unsettledGames = (poolState.games || []).filter(g => g.status !== 'final' && !isGameNonPlayable(g));
+  if (unsettledGames.length > 0 && !force) {
+    throw new RolloverPreconditionError(
+      `Cannot finalize Week ${currentWeek}: ${unsettledGames.length} playable game(s) are not yet final.`,
+      unsettledGames.map(g => g.gameNumber)
+    );
+  }
+
+  // Capture any early Week N+1 picks already submitted before rollover so they are preserved!
+  const nextWeekNumber = Math.min(22, currentWeek + 1);
+  const preservedNextWeekPicks: Record<string, PlayerPickData> = {};
+  for (const [cName, pData] of Object.entries(poolState.picks || {})) {
+    if (pData && pData.week === nextWeekNumber && pData.picks && Object.keys(pData.picks).length > 0) {
+      preservedNextWeekPicks[cName] = { ...pData };
+    }
+  }
 
   // Stage 2: Crown weekly winner & freeze scores to Historical Vault
   console.log(`[Tuesday Pipeline] [Stage 2/7] Compiling standings, awarding weekly crown & freezing into Vault...`);
@@ -2954,14 +3208,13 @@ export async function executeTuesdayCyclePipeline(targetWeek?: number, overrideW
   console.log(`[Tuesday Pipeline] [Stage 4/7] Archiving submitted picks to disk archive...`);
   const archivePath = path.join(DATA_DIR, `week${currentWeek}-picks-archive.json`);
   try {
-    fs.writeFileSync(archivePath, JSON.stringify(poolState.picks, null, 2), 'utf-8');
+    writeFileAtomically(archivePath, JSON.stringify(poolState.picks, null, 2));
     console.log(`[Tuesday Pipeline] Archived Week ${currentWeek} picks to ${archivePath}`);
   } catch (archErr: any) {
     console.warn(`[Tuesday Pipeline] Disk archive notice:`, archErr.message);
   }
 
   // Stage 5: Advance games week number, reset statuses for new week to scheduled, and scrape ESPN spreads
-  const nextWeekNumber = Math.min(18, currentWeek + 1);
   console.log(`[Tuesday Pipeline] [Stage 5/7] Advancing board from Week ${currentWeek} to Week ${nextWeekNumber} & scraping spreads...`);
   const scrapedOdds = await scrapePointSpreadsForWeek(nextWeekNumber);
 
@@ -2986,39 +3239,50 @@ export async function executeTuesdayCyclePipeline(targetWeek?: number, overrideW
     console.log(`[Tuesday Pipeline] Generated schedule and updated point spreads for Week ${nextWeekNumber} (${scrapedOdds.length} games processed).`);
   }
 
-  // Stage 6: Reset active pick sheets to clean slates for Week N+1 (and populate Vegas Bot Favorites if enabled)
-  console.log(`[Tuesday Pipeline] [Stage 6/7] Resetting pick sheets to clean slates for Week ${nextWeekNumber}...`);
+  // Stage 6: Reset active pick sheets to clean slates for Week N+1 (preserving any early Week N+1 picks; Vegas Bot populates at T-5m before Game 1)
+  console.log(`[Tuesday Pipeline] [Stage 6/7] Resetting pick sheets to clean slates for Week ${nextWeekNumber} (preserving ${Object.keys(preservedNextWeekPicks).length} early sheet(s))...`);
   const botName = getConfiguredBotName(poolState);
   const cleanPicks: Record<string, PlayerPickData> = {};
   (poolState.players || INITIAL_PLAYERS).forEach(p => {
     const cleanName = (p.id === 'elvis' || p.isElvis) ? botName : p.name;
-    cleanPicks[cleanName] = {
-      contenderName: cleanName,
-      picks: {},
-      tiebreaker: ''
-    };
+    const early = preservedNextWeekPicks[cleanName];
+    if (early) {
+      const normalizedEarly: Record<number, string> = {};
+      for (const [gStr, rawTeam] of Object.entries(early.picks || {})) {
+        const gNum = Number(gStr);
+        const gameObj = poolState.games.find(g => g.gameNumber === gNum);
+        const norm = gameObj ? normalizeTeamPickForGame(gameObj, rawTeam) : rawTeam;
+        if (norm) normalizedEarly[gNum] = norm;
+      }
+      cleanPicks[cleanName] = {
+        ...early,
+        contenderName: cleanName,
+        picks: normalizedEarly,
+        week: nextWeekNumber
+      };
+    } else {
+      cleanPicks[cleanName] = {
+        contenderName: cleanName,
+        picks: {},
+        tiebreaker: '',
+        week: nextWeekNumber
+      };
+    }
   });
-
-  const hasElvis = (poolState.players || []).some(p => p.id === 'elvis' || p.isElvis || p.name === botName);
-  if (hasElvis && poolState.games && poolState.games.length > 0) {
-    cleanPicks[botName] = getElvisVegasFavorites(poolState.games, botName);
-  }
 
   poolState.picks = cleanPicks;
 
-  // Stage 7: Explicitly reset all contender pick documents in Cloud Firestore (if cloud db enabled)
+  // Stage 7: Explicitly synchronize clean/preserved pick documents in Cloud Firestore (if cloud db enabled)
   if (db) {
-    console.log(`[Tuesday Pipeline] [Stage 7/7] Synchronizing clean pick sheets to Cloud Firestore...`);
-    try {
+    console.log(`[Tuesday Pipeline] [Stage 7/7] Synchronizing Week ${nextWeekNumber} pick sheets to Cloud Firestore...`);
+    const entries = Object.entries(cleanPicks);
+    await guardedServerCloudWrite('picks/rollover', 'executeTuesdayCyclePipeline', async () => {
       const batch = writeBatch(db);
-      Object.entries(cleanPicks).forEach(([cName, pData]) => {
+      entries.forEach(([cName, pData]) => {
         batch.set(doc(db, 'picks', cName), pData);
       });
       await batch.commit();
-      console.log('[Tuesday Pipeline] ✓ Successfully reset all contender pick sheets in Cloud Firestore.');
-    } catch (fsErr: any) {
-      console.warn('[Tuesday Pipeline] Firestore batch write notice:', fsErr.message);
-    }
+    }, entries.length);
   }
 
   // Record Master Clock completed events for both dispatch and advance
@@ -3129,7 +3393,7 @@ Return JSON strictly in this format (no markdown formatting outside json):
   "tiebreaker": 45
 }`;
 
-    const response = await ai.models.generateContent({
+    const response = await getGeminiClient().models.generateContent({
       model: 'gemini-2.5-flash',
       contents: [
         {
@@ -3534,22 +3798,74 @@ app.post('/api/admin/advance-week', async (req, res) => {
     const overrideWinner = req.body.winnerName || undefined;
     const force = Boolean(req.body.force);
 
-    // Validation layer: verify all current games are final before advancing week
+    // Validation layer: verify all current playable games are final before advancing week
     const currentGames = poolState.games || [];
-    const nonFinal = currentGames.filter(g => g.status !== 'final');
+    const nonFinal = currentGames.filter(g => g.status !== 'final' && !isGameNonPlayable(g));
     if (nonFinal.length > 0 && !force) {
-      return res.status(400).json({
+      return res.status(409).json({
         success: false,
-        error: `Cannot advance week: ${nonFinal.length} game(s) are not marked as 'final'. All matchups must be final before advancing.`
+        error: `Cannot advance week: ${nonFinal.length} playable game(s) are not marked as 'final'. All matchups must be final before advancing.`,
+        nonFinalGames: nonFinal.map(g => g.gameNumber)
       });
     }
 
-    const result = await executeTuesdayCyclePipeline(weekNumber, overrideWinner);
+    const result = await executeTuesdayCyclePipeline(weekNumber, overrideWinner, force);
     res.json(result);
   } catch (err: any) {
+    if (err instanceof RolloverPreconditionError) {
+      return res.status(409).json({ success: false, error: err.message, nonFinalGames: err.nonFinalGames });
+    }
     console.error('[Advance Week] Error advancing week:', err);
     res.status(500).json({ error: 'Failed to advance week: ' + err.message });
   }
+});
+
+// Schedule Baseline Archive & Live Drift / Weather / Cancel Audit Endpoints
+app.get('/api/schedule/verify', async (_req, res) => {
+  try {
+    ensureSeasonBaselineArchive();
+    const baseline = loadBaselineSeasonSchedule();
+    const active = loadSeasonSchedule();
+    const drift = await verifyLiveScheduleAndDetectDrift(poolState.games || []);
+    if (drift.updatedBoardGames && (drift.boardChangedCount || 0) > 0) {
+      poolState.games = drift.updatedBoardGames;
+      await savePoolState(poolState, false);
+    }
+    res.json({
+      success: true,
+      hasBaselineArchive: Boolean(baseline),
+      baselineGeneratedAtIso: baseline?.generatedAtIso || null,
+      activeLastVerifiedAtIso: active?.lastVerifiedAtIso || null,
+      drift,
+      changeLogCount: loadScheduleChangeLog().length
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.get('/api/schedule/changes', (_req, res) => {
+  const events = loadScheduleChangeLog();
+  res.json({
+    success: true,
+    count: events.length,
+    events
+  });
+});
+
+app.get('/api/admin/watchdog', (_req, res) => {
+  res.json({
+    success: true,
+    watchdog: getServerWatchdogStatus()
+  });
+});
+
+app.post('/api/admin/watchdog-reset', (req, res) => {
+  if (!verifyRequestAdminPin(req)) {
+    return res.status(401).json({ error: 'Unauthorized: Valid Admin PIN required.' });
+  }
+  const status = resetServerWatchdogBreaker();
+  res.json({ success: true, watchdog: status });
 });
 
 // Export & Download full pool storage backup as direct JSON attachment
@@ -3581,6 +3897,9 @@ app.post('/api/admin/import-backup', async (req, res) => {
 // -------------------------------------------------------------
 
 async function startServer() {
+  // Ensure immutable beginning-of-season schedule archive exists on startup
+  ensureSeasonBaselineArchive();
+
   // Sync latest state from Firestore cloud on startup
   syncFromCloud().catch(err => console.error('[Firebase Sync] Startup sync failed:', err.message));
 
@@ -3631,6 +3950,7 @@ async function startServer() {
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: {
         middlewareMode: true,

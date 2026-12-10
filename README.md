@@ -68,9 +68,14 @@ Open `http://localhost:3000` in your browser. On first launch, the **Setup Wizar
 
 ## Production Build & Backup
 
-- **Build Frontend Assets**:
+- **Build Frontend & Bundled Server Assets**:
   ```bash
   npm run build
+  ```
+- **Native Android / Play Store Packaging**:
+  Capacitor Android build assets, store icons, and signing release kits are cleanly isolated in `../Branham-Hills-Mobile-Packaging/umpire-pool`:
+  ```bash
+  npm run mobile:sync
   ```
 - **Export / Restore JSON Backups**:
   Use **Admin Hub → System Operations → Download Full JSON Backup** at the end of each week for off-machine archival, or **Restore JSON Backup** to migrate between hosts.

@@ -2,12 +2,12 @@ import { Game } from '../types';
 
 export type LeaguePhase = 
   | 'PRE_WEEK'      // 0 games kicked off
-  | 'TNF_LIVE'      // Thursday Night game is live
-  | 'TNF_FINAL'     // TNF is final (Triggers Friday Night Wire)
-  | 'SUNDAY_LIVE'   // Sunday slate is underway
-  | 'SNF_FINAL'     // Sunday night game is final (Triggers Sunday Night Recap)
-  | 'MNF_LIVE'      // Monday night game is underway
-  | 'MNF_FINAL'     // All 16 games final (Triggers Tuesday Final & Standings Freeze)
+  | 'TNF_LIVE'      // Early-week opener (Wed/Thu/Fri) is live or delayed
+  | 'TNF_FINAL'     // Early-week opener is final (Triggers Friday Night Wire)
+  | 'SUNDAY_LIVE'   // Weekend/Sunday slate is underway (includes Saturday slates)
+  | 'SNF_FINAL'     // Sunday night slate is final (Triggers Sunday Night Recap)
+  | 'MNF_LIVE'      // Finale / Monday/Tuesday night game is underway
+  | 'MNF_FINAL'     // All playable weekly games final (Triggers Tuesday Final & Standings Freeze)
   | 'WEEK_FROZEN';  // Standings frozen & archived
 
 export interface LeaguePulse {
@@ -19,6 +19,8 @@ export interface LeaguePulse {
   finalGames: number;
   liveGames: number;
   pendingGames: number;
+  delayedGames?: number;
+  canceledOrPostponedGames?: number;
   allGamesFinal: boolean;
   hasTNF: boolean;
   tnfFinal: boolean;
@@ -28,9 +30,19 @@ export interface LeaguePulse {
   canAdvanceWeek: boolean;
 }
 
+function getDayShortLower(g: Game): string {
+  return (g.day || '').trim().toLowerCase();
+}
+
 /**
  * Pure evaluator for the Official League Clock.
- * Decoupled: does NOT mutate state, touch database, or write picks.
+ * Resilient across all dynamic NFL swing schedules:
+ * - Wednesday openers (Christmas / Thanksgiving-eve)
+ * - Multi-game Thursdays (Thanksgiving tripleheader)
+ * - Friday games (Brazil opener / Black Friday / Christmas)
+ * - Saturday double/tripleheaders (Weeks 15-18 & Wild Card/Divisional)
+ * - Monday doubleheaders, zero-Monday weeks (Week 18 / Super Bowl), and Tuesday weather-makeup games
+ * - Weather delays (`delayed`), postponements (`postponed`), and cancellations (`canceled`)
  */
 export function evaluateLeaguePulse(games: Game[]): LeaguePulse {
   const totalGames = games.length;
@@ -39,11 +51,13 @@ export function evaluateLeaguePulse(games: Game[]): LeaguePulse {
       phase: 'PRE_WEEK',
       phaseLabel: 'Pre-Kickoff',
       phaseDescription: 'Picks open for all matchups',
-      currentWeek: 4,
+      currentWeek: 14,
       totalGames: 0,
       finalGames: 0,
       liveGames: 0,
       pendingGames: 0,
+      delayedGames: 0,
+      canceledOrPostponedGames: 0,
       allGamesFinal: false,
       hasTNF: false,
       tnfFinal: false,
@@ -54,22 +68,71 @@ export function evaluateLeaguePulse(games: Game[]): LeaguePulse {
     };
   }
 
-  const currentWeek = games.find(g => typeof g.week === 'number' && g.week > 0)?.week || games[0]?.week || 4;
-  const finalGames = games.filter(g => g.status === 'final').length;
-  const liveGames = games.filter(g => g.status === 'in_progress').length;
-  const pendingGames = games.filter(g => g.status === 'scheduled' || !g.status).length;
-  const allGamesFinal = finalGames === totalGames && totalGames > 0;
+  const currentWeek = games.find(g => typeof g.week === 'number' && g.week > 0)?.week || games[0]?.week || 14;
+  // Exclude canceled/postponed games from playableGames so a canceled/postponed NFL game never stalls allGamesFinal,
+  // while keeping 'delayed' games inside playableGames so rollover safely waits for weather-delayed games to finish!
+  const playableGames = games.filter(g => g.status !== 'canceled' && g.status !== 'postponed');
+  const canceledOrPostponedGames = totalGames - playableGames.length;
+  const effectiveTotalGames = playableGames.length;
+  const finalGames = playableGames.filter(g => g.status === 'final').length;
+  const delayedGames = playableGames.filter(g => g.status === 'delayed').length;
+  const liveGames = playableGames.filter(g => g.status === 'in_progress' || g.status === 'delayed').length;
+  const pendingGames = playableGames.filter(g => g.status === 'scheduled' || !g.status).length;
+  const allGamesFinal = finalGames === effectiveTotalGames && effectiveTotalGames > 0;
 
-  // Identify special marquee games
-  const tnfGame = games.find(g => g.isTNF || (g.day && g.day.toLowerCase().includes('thu')) || (g.kickoffTime && g.kickoffTime.toLowerCase().includes('thu')));
-  const snfGame = games.find(g => g.isSNF || (g.day && g.day.toLowerCase().includes('sun night')) || (g.kickoffTime && g.kickoffTime.toLowerCase().includes('sun night')));
-  const mnfGame = games.find(g => g.isMNF || (g.day && g.day.toLowerCase().includes('mon')) || (g.kickoffTime && g.kickoffTime.toLowerCase().includes('mon')));
+  // Early-week opener anchor: handles Wed + Thu (anchor on last Thu if Thu exists, else Wed, or explicit isTNF)
+  const thursdayGames = playableGames.filter(g =>
+    g.isTNF || getDayShortLower(g).startsWith('thu') || (g.kickoffTime && g.kickoffTime.toLowerCase().includes('thu'))
+  );
+  const wednesdayGames = playableGames.filter(g => getDayShortLower(g).startsWith('wed'));
+  const earlyOpenerPool = thursdayGames.length > 0 ? thursdayGames : wednesdayGames;
+  const tnfGame = earlyOpenerPool.length > 0 ? earlyOpenerPool[earlyOpenerPool.length - 1] : undefined;
 
-  const tnfFinal = tnfGame?.status === 'final';
-  const tnfLive = tnfGame?.status === 'in_progress';
-  const snfFinal = snfGame?.status === 'final';
-  const mnfFinal = mnfGame?.status === 'final' || allGamesFinal;
-  const mnfLive = mnfGame?.status === 'in_progress';
+  // Finale / MNF anchor: handles Monday games, Tuesday weather-rescheduled games, explicit isMNF, or Week 18/Super Bowl finale
+  const lateFinaleGames = playableGames.filter(g => {
+    const d = getDayShortLower(g);
+    return g.isMNF || d.startsWith('mon') || d.startsWith('tue') || (g.kickoffTime && g.kickoffTime.toLowerCase().includes('mon'));
+  });
+  const mnfGames = lateFinaleGames.length > 0
+    ? lateFinaleGames
+    : (playableGames.length > 0 ? [playableGames[playableGames.length - 1]] : []);
+  const mnfGame = mnfGames.length > 0 ? mnfGames[mnfGames.length - 1] : undefined;
+
+  // Weekend / Sunday slate (includes Fri/Sat/Sun games that are neither the early opener nor the finale)
+  const sundaySlateGames = playableGames.filter(g => {
+    if (mnfGames.includes(g)) return false;
+    const d = getDayShortLower(g);
+    if (d.startsWith('wed') || d.startsWith('thu')) return false;
+    return true;
+  });
+
+  const snfGame = playableGames.find(g =>
+    !mnfGames.includes(g) && (
+      g.isSNF ||
+      (g.day && g.day.toLowerCase().includes('sun night')) ||
+      (g.kickoffTime && g.kickoffTime.toLowerCase().includes('sun night')) ||
+      (getDayShortLower(g).startsWith('sun') && g.kickoffTime && (g.kickoffTime.includes('5:') || g.kickoffTime.includes('8:')))
+    )
+  ) || (sundaySlateGames.length > 0 ? sundaySlateGames[sundaySlateGames.length - 1] : undefined);
+
+  // Only treat Sunday Night as distinct from MNF when there are actual post-Sunday games (e.g. Mon/Tue)
+  const hasDistinctPostSundayFinale = lateFinaleGames.some(g => {
+    const d = getDayShortLower(g);
+    return d.startsWith('mon') || d.startsWith('tue');
+  });
+  const mnfGamesCount = hasDistinctPostSundayFinale ? mnfGames.length : 0;
+  const nonMnfCount = Math.max(1, effectiveTotalGames - mnfGamesCount);
+
+  const tnfFinal = Boolean(tnfGame && tnfGame.status === 'final');
+  const tnfLive = Boolean(tnfGame && (tnfGame.status === 'in_progress' || tnfGame.status === 'delayed'));
+  const snfFinal = Boolean(
+    hasDistinctPostSundayFinale &&
+    snfGame &&
+    snfGame.status === 'final' &&
+    finalGames >= nonMnfCount
+  );
+  const mnfFinal = allGamesFinal || (mnfGames.length > 0 && mnfGames.every(g => g.status === 'final') && finalGames >= effectiveTotalGames);
+  const mnfLive = mnfGames.some(g => g.status === 'in_progress' || g.status === 'delayed');
 
   let phase: LeaguePhase = 'PRE_WEEK';
   let phaseLabel = 'Pre-Kickoff';
@@ -78,31 +141,31 @@ export function evaluateLeaguePulse(games: Game[]): LeaguePulse {
 
   if (allGamesFinal) {
     phase = 'MNF_FINAL';
-    phaseLabel = 'Week Complete';
-    phaseDescription = `All ${totalGames} games complete. Standings finalized and certified.`;
+    phaseLabel = 'Week Complete (All Games Final)';
+    phaseDescription = `All ${effectiveTotalGames} playable games final${canceledOrPostponedGames > 0 ? ` (${canceledOrPostponedGames} push/postponed)` : ''}. The Weekly Final ready.`;
     recommendedDispatch = 'tuesday';
-  } else if (mnfLive) {
+  } else if (mnfLive && hasDistinctPostSundayFinale) {
     phase = 'MNF_LIVE';
-    phaseLabel = 'Monday Night Football Live';
-    phaseDescription = 'Final primetime matchup underway. Tiebreaker points deciding the crown.';
-  } else if (snfFinal || (finalGames === totalGames - 1 && !mnfFinal)) {
+    phaseLabel = delayedGames > 0 ? 'Finale Weather Delay' : 'Monday Night Football Live';
+    phaseDescription = 'Final game underway. Tiebreaker points deciding the crown.';
+  } else if (snfFinal || (hasDistinctPostSundayFinale && finalGames >= nonMnfCount && !mnfFinal)) {
     phase = 'SNF_FINAL';
     phaseLabel = 'Sunday Slate Final';
-    phaseDescription = `${finalGames} of ${totalGames} games final. Monday Night decider pending.`;
+    phaseDescription = 'Sunday action wrapped. Sunday Night Live ready.';
     recommendedDispatch = 'sunday';
-  } else if (liveGames > 0) {
+  } else if (liveGames > 0 && (!tnfLive || finalGames > 0)) {
     phase = 'SUNDAY_LIVE';
-    phaseLabel = 'NFL Action Live';
-    phaseDescription = `${liveGames} live game${liveGames > 1 ? 's' : ''} in progress • ${finalGames}/${totalGames} final`;
+    phaseLabel = delayedGames > 0 ? `NFL Action (${delayedGames} Delayed)` : 'NFL Action Live';
+    phaseDescription = `${liveGames} active game${liveGames === 1 ? '' : 's'} on the board`;
   } else if (tnfFinal) {
     phase = 'TNF_FINAL';
-    phaseLabel = 'Thursday Opener Final';
-    phaseDescription = `Thursday opener in the books • ${finalGames}/${totalGames} final`;
+    phaseLabel = 'Opener Final';
+    phaseDescription = 'Early-week opener final. The Friday Wire and Injury Report ready.';
     recommendedDispatch = 'friday';
   } else if (tnfLive) {
     phase = 'TNF_LIVE';
-    phaseLabel = 'Thursday Night Opener Live';
-    phaseDescription = 'Thursday opener in progress. Remaining games pending.';
+    phaseLabel = 'Early-Week Opener Live';
+    phaseDescription = 'Opening game in progress. Remaining games unlocked.';
   }
 
   return {
@@ -114,12 +177,14 @@ export function evaluateLeaguePulse(games: Game[]): LeaguePulse {
     finalGames,
     liveGames,
     pendingGames,
+    delayedGames,
+    canceledOrPostponedGames,
     allGamesFinal,
     hasTNF: Boolean(tnfGame),
     tnfFinal,
     snfFinal,
     mnfFinal,
     recommendedDispatch,
-    canAdvanceWeek: allGamesFinal || finalGames >= 15
+    canAdvanceWeek: allGamesFinal
   };
 }
