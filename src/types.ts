@@ -1,12 +1,14 @@
 export interface Game {
   gameNumber: number;
+  espnEventId?: string;
   awayTeam: string;
   homeTeam: string;
   day: string;
   kickoffTime: string;
   officialWinner?: string | null;
   isTie?: boolean;
-  status: 'scheduled' | 'in_progress' | 'final';
+  isWeatherDelayed?: boolean;
+  status: 'scheduled' | 'in_progress' | 'final' | 'delayed' | 'postponed' | 'canceled';
   awayScore?: number;
   homeScore?: number;
   favorite: string;
@@ -49,10 +51,11 @@ export interface Player {
 export interface PlayerPickData {
   contenderName: string;
   picks: Record<number, string>; // gameNumber -> pickedTeam
-  autoDefaultGames?: number[]; // list of gameNumbers auto-assigned Vegas favorites at kickoff
+  autoDefaultGames?: number[]; // list of gameNumbers auto-assigned Vegas favorites at T-5m
   isAutoDefaultTiebreaker?: boolean;
   tiebreaker: number | '';
   submittedAt?: string;
+  week?: number;
 }
 
 export interface StandingsRow {
@@ -110,6 +113,7 @@ export interface WeeklyDispatch {
   subject?: string;
   preheader?: string;
   consultantQuote: string;
+  adminNote?: string;
   status?: string;
   dispatch_type?: string;
   draftId?: string;

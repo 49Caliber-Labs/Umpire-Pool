@@ -24,6 +24,7 @@ import { Game, Player, PlayerPickData, SeasonHistory } from '../types';
 import { HelpModal } from './HelpModal';
 import { isGameLockedByKickoff } from '../utils/storageSanitizer';
 import { isGameTie } from '../utils/nflTieEngine';
+import { resolveGameFavorite } from '../utils/pickRulesEngine';
 import { PoolSetupConfig, DEFAULT_POOL_CONFIG } from '../config/leagueConfig';
 import { isAdminPinUnlocked, setAdminPinUnlocked, verifyAdminPin } from '../utils/adminAuth';
 
@@ -75,7 +76,13 @@ const WeeklyPickGameCard: React.FC<WeeklyPickGameCardProps> = memo(({
   const isAwayPicked = pickedTeam === game.awayTeam;
   const isHomePicked = pickedTeam === game.homeTeam;
   const isKickoffLocked = isGameLockedByKickoff(game);
-  const isNaturallyLocked = game.status === 'final' || game.status === 'in_progress' || isKickoffLocked;
+  const isNaturallyLocked =
+    game.status === 'final' ||
+    game.status === 'in_progress' ||
+    game.status === 'delayed' ||
+    game.status === 'postponed' ||
+    game.status === 'canceled' ||
+    isKickoffLocked;
   const isLocked = isNaturallyLocked && !isUnlockedOverride;
 
   const handleTeamClick = (team: string) => {
@@ -141,6 +148,21 @@ const WeeklyPickGameCard: React.FC<WeeklyPickGameCardProps> = memo(({
             {game.status === 'in_progress' && (
               <span className="text-[10px] font-bold text-amber-900 bg-amber-200 px-1.5 py-0.2 rounded animate-pulse">
                 Live ({game.awayScore}-{game.homeScore})
+              </span>
+            )}
+            {(game.status === 'delayed' || game.isWeatherDelayed) && (
+              <span className="text-[10px] font-bold text-amber-950 bg-amber-200 border border-amber-400 px-1.5 py-0.2 rounded">
+                ⛈️ Weather Delay
+              </span>
+            )}
+            {game.status === 'postponed' && (
+              <span className="text-[10px] font-bold text-orange-950 bg-orange-100 border border-orange-300 px-1.5 py-0.2 rounded">
+                ⏸️ Postponed
+              </span>
+            )}
+            {game.status === 'canceled' && (
+              <span className="text-[10px] font-bold text-rose-950 bg-rose-100 border border-rose-300 px-1.5 py-0.2 rounded">
+                🚫 Canceled (0-0 Push)
               </span>
             )}
             {game.status === 'scheduled' && (
@@ -321,6 +343,21 @@ const WeeklyPickGameCard: React.FC<WeeklyPickGameCardProps> = memo(({
             <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-900 bg-amber-200/90 px-2 py-0.5 rounded animate-pulse shadow-2xs">
               <Clock className="w-3 h-3 text-amber-800" />
               Live: {game.quarter || '4Q'} ({game.awayScore} - {game.homeScore})
+            </span>
+          )}
+          {(game.status === 'delayed' || game.isWeatherDelayed) && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-950 bg-amber-200 border border-amber-400 px-2 py-0.5 rounded shadow-2xs">
+              ⛈️ Weather Delay
+            </span>
+          )}
+          {game.status === 'postponed' && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-orange-950 bg-orange-100 border border-orange-300 px-2 py-0.5 rounded shadow-2xs">
+              ⏸️ Postponed
+            </span>
+          )}
+          {game.status === 'canceled' && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-bold text-rose-950 bg-rose-100 border border-rose-300 px-2 py-0.5 rounded shadow-2xs">
+              🚫 Canceled (0-0 Push)
             </span>
           )}
           {game.status === 'scheduled' && (
@@ -627,7 +664,29 @@ export const WeeklyPicksTab: React.FC<WeeklyPicksTabProps> = memo(({
     }
   };
 
-  // Debounced Auto-Save for MNF Combined Points Tiebreaker (400ms)
+  const commitTiebreakerValue = (val: string) => {
+    if (!activePlayer) return;
+    let tbNumber: number | '' = '';
+    if (val.trim() !== '') {
+      const parsed = Number(val);
+      if (!isNaN(parsed) && parsed >= 0 && parsed <= 150) {
+        tbNumber = parsed;
+      }
+    }
+    setSaveStatus('saving');
+    const effectiveContenderPicks = {
+      ...(allPicks[activePlayer.name]?.picks || {}),
+      ...selectedPicks
+    };
+    onSavePicks(activePlayer.name, effectiveContenderPicks, tbNumber, isUnlockedOverride);
+
+    if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
+    saveTimeoutRef.current = setTimeout(() => {
+      setSaveStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'saved');
+    }, 350);
+  };
+
+  // Debounced Auto-Save for MNF Combined Points Tiebreaker (750ms + immediate onBlur flush)
   const handleTiebreakerChange = (val: string) => {
     setTiebreakerInput(val);
     setErrorMessage(null);
@@ -635,25 +694,18 @@ export const WeeklyPicksTab: React.FC<WeeklyPicksTabProps> = memo(({
 
     if (tbDebounceRef.current) clearTimeout(tbDebounceRef.current);
     tbDebounceRef.current = setTimeout(() => {
-      let tbNumber: number | '' = '';
-      if (val.trim() !== '') {
-        const parsed = Number(val);
-        if (!isNaN(parsed) && parsed >= 0 && parsed <= 150) {
-          tbNumber = parsed;
-        }
-      }
-      setSaveStatus('saving');
-      const effectiveContenderPicks = {
-        ...(allPicks[activePlayer.name]?.picks || {}),
-        ...selectedPicks
-      };
-      onSavePicks(activePlayer.name, effectiveContenderPicks, tbNumber, isUnlockedOverride);
+      tbDebounceRef.current = null;
+      commitTiebreakerValue(val);
+    }, 750);
+  };
 
-      if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
-      saveTimeoutRef.current = setTimeout(() => {
-        setSaveStatus(typeof navigator !== 'undefined' && !navigator.onLine ? 'offline' : 'saved');
-      }, 350);
-    }, 400);
+  const handleTiebreakerBlur = () => {
+    if (!activePlayer) return;
+    if (tbDebounceRef.current) {
+      clearTimeout(tbDebounceRef.current);
+      tbDebounceRef.current = null;
+      commitTiebreakerValue(tiebreakerInput);
+    }
   };
 
   // Quick helper to fill remaining unpicked games with favorites and auto-save
@@ -661,7 +713,7 @@ export const WeeklyPicksTab: React.FC<WeeklyPicksTabProps> = memo(({
     const updated: Record<number, string> = { ...selectedPicks };
     games.forEach(g => {
       if (!updated[g.gameNumber] && !isGameLockedByKickoff(g)) {
-        updated[g.gameNumber] = g.favorite || g.homeTeam;
+        updated[g.gameNumber] = resolveGameFavorite(g);
       }
     });
     setSelectedPicks(updated);
@@ -1067,6 +1119,7 @@ export const WeeklyPicksTab: React.FC<WeeklyPicksTabProps> = memo(({
                 placeholder="e.g. 45"
                 value={tiebreakerInput}
                 onChange={(e) => handleTiebreakerChange(e.target.value)}
+                onBlur={handleTiebreakerBlur}
                 className="w-full bg-purple-50/50 border-2 border-purple-400 rounded-xl px-3.5 py-2.5 text-lg font-black text-slate-900 focus:outline-none focus:border-purple-600 focus:bg-white"
                 style={{ touchAction: 'manipulation' }}
               />

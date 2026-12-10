@@ -165,7 +165,10 @@ export function normalizePickData(
     contenderName,
     picks: normalizedPicks,
     tiebreaker,
-    submittedAt: rawPickData?.submittedAt || undefined
+    submittedAt: rawPickData?.submittedAt || undefined,
+    autoDefaultGames: Array.isArray(rawPickData?.autoDefaultGames) ? rawPickData.autoDefaultGames : undefined,
+    isAutoDefaultTiebreaker: rawPickData?.isAutoDefaultTiebreaker,
+    week: typeof rawPickData?.week === 'number' ? rawPickData.week : undefined
   };
 }
 
@@ -230,11 +233,14 @@ export function normalizeAllPicks(
 export function normalizeGames(rawGames: Game[]): Game[] {
   return rawGames.map(g => ({
     gameNumber: g.gameNumber,
+    espnEventId: g.espnEventId,
     awayTeam: g.awayTeam,
     homeTeam: g.homeTeam,
     day: g.day,
     kickoffTime: g.kickoffTime,
     officialWinner: g.officialWinner ?? null,
+    isTie: Boolean(g.isTie || g.officialWinner === 'TIE'),
+    isWeatherDelayed: Boolean(g.isWeatherDelayed),
     status: g.status,
     awayScore: typeof g.awayScore === 'number' ? g.awayScore : undefined,
     homeScore: typeof g.homeScore === 'number' ? g.homeScore : undefined,
@@ -242,6 +248,8 @@ export function normalizeGames(rawGames: Game[]): Game[] {
     spread: g.spread,
     overUnder: typeof g.overUnder === 'number' ? g.overUnder : 45.5,
     isMNF: Boolean(g.isMNF),
+    isTNF: Boolean(g.isTNF),
+    isSNF: Boolean(g.isSNF),
     week: typeof g.week === 'number' ? g.week : 6,
     awayRecord: g.awayRecord || '',
     homeRecord: g.homeRecord || '',
@@ -261,7 +269,13 @@ export function normalizeGames(rawGames: Game[]): Game[] {
  * Determines whether a game has officially kicked off based on game status or kickoff timestamp
  */
 export function isGameLockedByKickoff(game: Game, currentTime: number = Date.now()): boolean {
-  if (game.status === 'final' || game.status === 'in_progress') {
+  if (
+    game.status === 'final' ||
+    game.status === 'in_progress' ||
+    game.status === 'delayed' ||
+    game.status === 'canceled' ||
+    game.status === 'postponed'
+  ) {
     return true;
   }
   if (game.kickoffIso) {

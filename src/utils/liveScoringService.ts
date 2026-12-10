@@ -144,13 +144,29 @@ function buildGamesFromEspnEvents(events: any[], espnWeek: number): Game[] {
     const awayScore = away.score !== undefined ? Number(away.score) : undefined;
     const homeScore = home.score !== undefined ? Number(home.score) : undefined;
 
-    let status: 'scheduled' | 'in_progress' | 'final' = 'scheduled';
+    let status: Game['status'] = 'scheduled';
     let officialWinner: string | null = null;
     let quarter: string | undefined;
     let clock: string | undefined = eventStatus.displayClock;
     const statusDetail: string = eventStatus.type?.detail || '';
+    const typeName = String(eventStatus.type?.name || '').toLowerCase();
+    const detailLower = statusDetail.toLowerCase();
+    let isWeatherDelayed = false;
 
-    if (state === 'post') {
+    if (typeName.includes('cancel') || detailLower.includes('canceled') || detailLower.includes('cancelled')) {
+      status = 'canceled';
+      quarter = 'CANCELED';
+      clock = '0:00';
+      officialWinner = 'TIE';
+    } else if (typeName.includes('postpone') || detailLower.includes('postponed')) {
+      status = 'postponed';
+      quarter = 'POSTPONED';
+      officialWinner = null;
+    } else if (typeName.includes('delay') || typeName.includes('suspend') || detailLower.includes('weather delay') || detailLower.includes('lightning')) {
+      status = 'delayed';
+      quarter = 'DELAY';
+      isWeatherDelayed = true;
+    } else if (state === 'post') {
       status = 'final';
       quarter = 'FINAL';
       clock = '0:00';
@@ -173,6 +189,7 @@ function buildGamesFromEspnEvents(events: any[], espnWeek: number): Game[] {
     return {
       gameNumber: idx + 1,
       week: espnWeek,
+      espnEventId: ev.id ? String(ev.id) : undefined,
       awayTeam,
       homeTeam,
       awayRecord,
@@ -184,6 +201,7 @@ function buildGamesFromEspnEvents(events: any[], espnWeek: number): Game[] {
       kickoffTime,
       kickoffIso: ev.date,
       status,
+      isWeatherDelayed,
       awayScore,
       homeScore,
       officialWinner,
@@ -202,13 +220,31 @@ function buildGamesFromEspnEvents(events: any[], espnWeek: number): Game[] {
 /**
  * Fetch real-time live scores from ESPN NFL API
  */
-export async function fetchLiveNFLScores(currentGames: Game[]): Promise<SyncResult> {
+export async function fetchLiveNFLScores(
+  currentGames: Game[],
+  options?: { syncCurrentEspnWeek?: boolean }
+): Promise<SyncResult> {
   try {
-    const res = await fetch(ESPN_NFL_SCOREBOARD_URL, {
-      headers: {
-        'Accept': 'application/json',
-      }
-    });
+    const rawWeek = currentGames.find(g => typeof g.week === 'number' && g.week > 0)?.week || currentGames[0]?.week || 14;
+    const isPostseason = rawWeek > 18;
+    const seasonType = isPostseason ? 3 : 2;
+    const espnWeek = isPostseason ? (rawWeek >= 22 ? 5 : rawWeek - 18) : rawWeek;
+    const targetUrl = options?.syncCurrentEspnWeek
+      ? ESPN_NFL_SCOREBOARD_URL
+      : `${ESPN_NFL_SCOREBOARD_URL}?seasontype=${seasonType}&week=${espnWeek}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
+    try {
+      res = await fetch(targetUrl, {
+        signal: controller.signal,
+        headers: {
+          'Accept': 'application/json',
+        }
+      });
+    } finally {
+      clearTimeout(timer);
+    }
 
     if (!res.ok) {
       throw new Error(`ESPN API returned HTTP ${res.status}`);
@@ -221,7 +257,13 @@ export async function fetchLiveNFLScores(currentGames: Game[]): Promise<SyncResu
       throw new Error('No NFL events found in ESPN response');
     }
 
-    const detectedEspnWeek = Number(data.week?.number) || currentGames[0]?.week || 11;
+    const detectedSeasonType = Number(data.season?.type) || seasonType;
+    const rawEspnWeekNum = Number(data.week?.number) || espnWeek;
+    const detectedAppWeek =
+      detectedSeasonType === 3
+        ? (rawEspnWeekNum >= 5 ? 22 : 18 + rawEspnWeekNum)
+        : rawEspnWeekNum;
+
     let matchedGamesCount = 0;
     for (const game of currentGames) {
       const hasMatch = events.some(event => {
@@ -237,8 +279,8 @@ export async function fetchLiveNFLScores(currentGames: Game[]): Promise<SyncResu
       if (hasMatch) matchedGamesCount++;
     }
 
-    if (matchedGamesCount < Math.max(1, Math.floor(currentGames.length / 2))) {
-      const rebuiltGames = buildGamesFromEspnEvents(events, detectedEspnWeek);
+    if (options?.syncCurrentEspnWeek && matchedGamesCount < Math.max(1, Math.floor(currentGames.length / 2))) {
+      const rebuiltGames = buildGamesFromEspnEvents(events, detectedAppWeek);
       return {
         updatedGames: rebuiltGames,
         liveCount: rebuiltGames.filter(g => g.status === 'in_progress').length,
@@ -278,16 +320,33 @@ export async function fetchLiveNFLScores(currentGames: Game[]): Promise<SyncResu
       const awayScore = away?.score !== undefined ? Number(away.score) : game.awayScore;
       const homeScore = home?.score !== undefined ? Number(home.score) : game.homeScore;
 
-      let newStatus: 'scheduled' | 'in_progress' | 'final' = 'scheduled';
+      let newStatus: Game['status'] = 'scheduled';
       let officialWinner = game.officialWinner;
       let quarter = game.quarter;
       let clock = eventStatus?.displayClock || game.clock;
       const statusDetail = eventStatus?.type?.detail || '';
+      const typeName = String(eventStatus?.type?.name || '').toLowerCase();
+      const detailLower = statusDetail.toLowerCase();
+      let isWeatherDelayed = Boolean(game.isWeatherDelayed);
 
-      if (state === 'post') {
+      if (typeName.includes('cancel') || detailLower.includes('canceled') || detailLower.includes('cancelled')) {
+        newStatus = 'canceled';
+        quarter = 'CANCELED';
+        clock = '0:00';
+        officialWinner = 'TIE';
+      } else if (typeName.includes('postpone') || detailLower.includes('postponed')) {
+        newStatus = 'postponed';
+        quarter = 'POSTPONED';
+        officialWinner = null;
+      } else if (typeName.includes('delay') || typeName.includes('suspend') || detailLower.includes('weather delay') || detailLower.includes('lightning')) {
+        newStatus = 'delayed';
+        quarter = 'DELAY';
+        isWeatherDelayed = true;
+      } else if (state === 'post') {
         newStatus = 'final';
         quarter = 'FINAL';
         clock = '0:00';
+        isWeatherDelayed = false;
         if (awayScore !== undefined && homeScore !== undefined) {
           if (awayScore > homeScore) officialWinner = game.awayTeam;
           else if (homeScore > awayScore) officialWinner = game.homeTeam;
@@ -296,6 +355,7 @@ export async function fetchLiveNFLScores(currentGames: Game[]): Promise<SyncResu
       } else if (state === 'in') {
         newStatus = 'in_progress';
         officialWinner = null;
+        isWeatherDelayed = false;
         const period = eventStatus?.period;
         if (eventStatus?.type?.name === 'STATUS_HALFTIME') {
           quarter = 'HALF';
@@ -347,10 +407,13 @@ export async function fetchLiveNFLScores(currentGames: Game[]): Promise<SyncResu
 
       return {
         ...game,
+        espnEventId: matchedEvent.id ? String(matchedEvent.id) : game.espnEventId,
         status: newStatus,
+        isWeatherDelayed,
         awayScore,
         homeScore,
         officialWinner,
+        isTie: officialWinner === 'TIE',
         quarter,
         clock,
         statusDetail,
@@ -448,10 +511,11 @@ export function advanceSimulationStep(currentGames: Game[]): { games: Game[]; no
       };
     }
 
-    // If game 16 is scheduled and user wants to simulate live MNF action
-    if (game.gameNumber === 16 && game.status === 'scheduled') {
+    // If MNF game is scheduled and user wants to simulate live MNF action
+    const isMnfScheduled = (game.isMNF || (game.day && game.day.toLowerCase().includes('mon')) || game.gameNumber === 16) && game.status === 'scheduled';
+    if (isMnfScheduled) {
       simulatedChange = true;
-      eventNote = `⚡ Game 16 (Denver @ Kansas City) kicked off and is LIVE!`;
+      eventNote = `⚡ Game ${game.gameNumber} (${game.awayTeam} @ ${game.homeTeam}) kicked off and is LIVE!`;
       return {
         ...game,
         status: 'in_progress' as const,

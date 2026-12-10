@@ -18,6 +18,16 @@ export interface NflSundayReport {
   games: SundayGameSummary[];
   topUpsets: string[];
   marqueeStories: string[];
+  feedUnavailable?: boolean;
+}
+
+function escapeHtml(raw: string): string {
+  return String(raw || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 function fetchJson<T>(url: string): Promise<T> {
@@ -26,9 +36,10 @@ function fetchJson<T>(url: string): Promise<T> {
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
       },
-      timeout: 4500
+      timeout: 6500
     }, res => {
       if (res.statusCode !== 200) {
+        res.resume();
         return reject(new Error(`Status ${res.statusCode}`));
       }
       let body = '';
@@ -49,82 +60,32 @@ function fetchJson<T>(url: string): Promise<T> {
   });
 }
 
-// Fallback curated Sunday recaps in case external network is unreachable
-const FALLBACK_SUNDAY_REPORT: NflSundayReport = {
-  games: [
-    {
-      name: 'Atlanta Falcons at Green Bay Packers',
-      shortName: 'ATL @ GB',
-      homeTeam: 'Green Bay Packers',
-      awayTeam: 'Atlanta Falcons',
-      homeScore: 14,
-      awayScore: 35,
-      winner: 'Atlanta Falcons',
-      loser: 'Green Bay Packers',
-      status: 'Final',
-      isUpset: true,
-      notes: 'Falcons offensive explosion stuns Lambeau Field on Thursday night.'
-    },
-    {
-      name: 'Kansas City Chiefs at Los Angeles Chargers',
-      shortName: 'KC @ LAC',
-      homeTeam: 'Los Angeles Chargers',
-      awayTeam: 'Kansas City Chiefs',
-      homeScore: 17,
-      awayScore: 23,
-      winner: 'Kansas City Chiefs',
-      loser: 'Los Angeles Chargers',
-      status: 'Final',
-      isUpset: false,
-      notes: 'Mahomes engineers 4th-quarter comeback drive to stay unbeaten.'
-    },
-    {
-      name: 'Baltimore Ravens at Dallas Cowboys',
-      shortName: 'BAL @ DAL',
-      homeTeam: 'Dallas Cowboys',
-      awayTeam: 'Baltimore Ravens',
-      homeScore: 25,
-      awayScore: 28,
-      winner: 'Baltimore Ravens',
-      loser: 'Dallas Cowboys',
-      status: 'Final',
-      isUpset: false,
-      notes: 'Derrick Henry stamps out 151 yards and 2 TDs in Arlington thriller.'
-    },
-    {
-      name: 'Philadelphia Eagles at New Orleans Saints',
-      shortName: 'PHI @ NO',
-      homeTeam: 'New Orleans Saints',
-      awayTeam: 'Philadelphia Eagles',
-      homeScore: 12,
-      awayScore: 15,
-      winner: 'Philadelphia Eagles',
-      loser: 'New Orleans Saints',
-      status: 'Final',
-      isUpset: true,
-      notes: 'Saquon Barkley 65-yard sprint caps wild 4th quarter comeback.'
-    }
-  ],
-  topUpsets: [
-    'Atlanta Falcons (Road Underdog) dominant 35-14 upset over Green Bay',
-    'New Orleans Saints red-hot offense held to 12 points by stingy Eagles defense'
-  ],
-  marqueeStories: [
-    'Heavy favorites fell across early Sunday action, wrecking straight-up brackets',
-    'High-stakes defensive battles defined the afternoon slate with four 1-score finishes'
-  ]
+const EMPTY_LIVE_SUNDAY_REPORT: NflSundayReport = {
+  games: [],
+  topUpsets: [],
+  marqueeStories: [],
+  feedUnavailable: true
 };
 
 /**
  * Scrapes live Sunday NFL scores and news from ESPN public web feeds.
+ * Strictly zero fabricated/mock game scores: if ESPN is unreachable or no Sunday
+ * games have concluded yet, returns an empty report (`feedUnavailable: true`) so
+ * dispatches rely exclusively on verified `poolState.games` results.
  */
-export async function scrapeSundayNflAction(): Promise<NflSundayReport> {
+export async function scrapeSundayNflAction(weekNumber?: number): Promise<NflSundayReport> {
   if (typeof window !== 'undefined' || !https || typeof https.get !== 'function') {
-    return FALLBACK_SUNDAY_REPORT;
+    return EMPTY_LIVE_SUNDAY_REPORT;
   }
   try {
+    const scoreboardUrl = weekNumber && weekNumber > 0
+      ? (weekNumber > 18
+          ? `https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=3&week=${weekNumber >= 22 ? 5 : weekNumber - 18}`
+          : `https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard?seasontype=2&week=${weekNumber}`)
+      : 'https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard';
+
     const [scoreboardData, newsData] = await Promise.all([
-      fetchJson<any>('https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard').catch(() => null),
+      fetchJson<any>(scoreboardUrl).catch(() => null),
       fetchJson<any>('https://site.web.api.espn.com/apis/site/v2/sports/football/nfl/news').catch(() => null)
     ]);
 
@@ -146,17 +107,17 @@ export async function scrapeSundayNflAction(): Promise<NflSundayReport> {
         const isFinal = ev.status?.type?.completed === true;
 
         if (isFinal) {
+          const isTie = homeScore === awayScore;
           const homeWon = homeScore > awayScore;
-          const winner = homeWon ? homeComp.team.displayName : awayComp.team.displayName;
-          const loser = homeWon ? awayComp.team.displayName : homeComp.team.displayName;
-          
-          // Detect underdog upset (e.g. road team winning by 10+, or away dog winning)
-          const isAwayWinner = !homeWon;
-          const pointDiff = Math.abs(homeScore - awayScore);
-          const isUpset = isAwayWinner || pointDiff >= 14;
+          const winner = isTie ? `${awayComp.team.displayName} / ${homeComp.team.displayName} (TIE)` : (homeWon ? homeComp.team.displayName : awayComp.team.displayName);
+          const loser = isTie ? 'Push' : (homeWon ? awayComp.team.displayName : homeComp.team.displayName);
+          const odds = comp.odds?.[0];
+          const awayWasFav = Boolean(odds?.awayTeamOdds?.favorite);
+          const homeWasFav = Boolean(odds?.homeTeamOdds?.favorite);
+          const isUpset = !isTie && ((awayWasFav && homeWon) || (homeWasFav && !homeWon) || (!awayWasFav && !homeWasFav && !homeWon));
 
           const summary: SundayGameSummary = {
-            name: ev.name,
+            name: ev.name || `${awayComp.team.displayName} at ${homeComp.team.displayName}`,
             shortName: `${awayComp.team.abbreviation || awayComp.team.shortDisplayName} @ ${homeComp.team.abbreviation || homeComp.team.shortDisplayName}`,
             homeTeam: homeComp.team.displayName,
             awayTeam: awayComp.team.displayName,
@@ -166,7 +127,9 @@ export async function scrapeSundayNflAction(): Promise<NflSundayReport> {
             loser,
             status: 'Final',
             isUpset,
-            notes: `${winner} defeated ${loser} ${Math.max(homeScore, awayScore)}-${Math.min(homeScore, awayScore)}.`
+            notes: isTie
+              ? `${awayComp.team.displayName} and ${homeComp.team.displayName} deadlocked ${awayScore}-${homeScore}.`
+              : `${winner} defeated ${loser} ${Math.max(homeScore, awayScore)}-${Math.min(homeScore, awayScore)}.`
           };
           games.push(summary);
 
@@ -180,36 +143,44 @@ export async function scrapeSundayNflAction(): Promise<NflSundayReport> {
     if (newsData && Array.isArray(newsData.articles)) {
       for (const article of newsData.articles.slice(0, 4)) {
         if (article.headline) {
-          marqueeStories.push(article.headline);
+          marqueeStories.push(String(article.headline));
         }
       }
     }
 
-    if (games.length > 0) {
+    if (games.length > 0 || marqueeStories.length > 0) {
       return {
         games: games.slice(0, 6),
-        topUpsets: topUpsets.length > 0 ? topUpsets.slice(0, 3) : ['No massive upsets logged yet; favorites holding ground.'],
-        marqueeStories: marqueeStories.length > 0 ? marqueeStories.slice(0, 3) : FALLBACK_SUNDAY_REPORT.marqueeStories
+        topUpsets: topUpsets.slice(0, 3),
+        marqueeStories: marqueeStories.slice(0, 3),
+        feedUnavailable: false
       };
     }
   } catch (err: any) {
-    console.warn('[Sunday Scraper] Notice, using fallback curated report:', err.message);
+    console.warn('[Sunday Scraper] Live ESPN Sunday wire unavailable:', err.message);
   }
 
-  return FALLBACK_SUNDAY_REPORT;
+  return EMPTY_LIVE_SUNDAY_REPORT;
 }
 
 /**
  * Renders the Sunday NFL Action & Big Upsets wire HTML module.
  * Follows strict single-quote constraints: ALL HTML attributes use single quotes.
+ * Renders an empty string when live feed has 0 completed games so zero fake scores ever appear.
  */
 export function renderSundayActionAndUpsetsHtml(report: NflSundayReport): string {
-  const upsetsHtml = report.topUpsets.map(up => 
-    `<li style='margin-bottom:6px; color:#991b1b; font-weight:600;'>🚨 <strong>UPSET ALERT:</strong> ${up}</li>`
-  ).join('');
+  if (!report || (report.games.length === 0 && report.marqueeStories.length === 0)) {
+    return '';
+  }
+
+  const upsetsHtml = report.topUpsets.length > 0
+    ? report.topUpsets.map(up =>
+        `<li style='margin-bottom:6px; color:#991b1b; font-weight:600;'>🚨 <strong>UPSET ALERT:</strong> ${escapeHtml(up)}</li>`
+      ).join('')
+    : `<li style='margin-bottom:6px; color:#334155;'>Favorites held serve across completed matchups on the live wire.</li>`;
 
   const storiesHtml = report.marqueeStories.map(st =>
-    `<li style='margin-bottom:4px; color:#334155;'>• ${st}</li>`
+    `<li style='margin-bottom:4px; color:#334155;'>• ${escapeHtml(st)}</li>`
   ).join('');
 
   const gamePillsHtml = report.games.map(g => {
@@ -218,14 +189,14 @@ export function renderSundayActionAndUpsetsHtml(report: NflSundayReport): string
 
     return `<div style='${borderStyle} border-radius:6px; padding:8px 10px; min-width:140px; flex:1;'>
       <div style='display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;'>
-        <span style='font-size:10px; color:#64748b; font-weight:bold;'>${g.shortName}</span>
+        <span style='font-size:10px; color:#64748b; font-weight:bold;'>${escapeHtml(g.shortName)}</span>
         ${tag}
       </div>
       <div style='font-size:12px; font-weight:bold; color:#0f172a;'>
-        ${g.winner}
+        ${escapeHtml(g.winner)}
       </div>
       <div style='font-size:11px; color:#475569;'>
-        Def. ${g.loser} (${Math.max(g.homeScore, g.awayScore)}-${Math.min(g.homeScore, g.awayScore)})
+        ${g.loser === 'Push' ? `Tied (${g.awayScore}-${g.homeScore})` : `Def. ${escapeHtml(g.loser)} (${Math.max(g.homeScore, g.awayScore)}-${Math.min(g.homeScore, g.awayScore)})`}
       </div>
     </div>`;
   }).join('');
@@ -237,26 +208,21 @@ export function renderSundayActionAndUpsetsHtml(report: NflSundayReport): string
   </div>
   
   <div style='padding:14px;'>
-    <!-- Marquee Game Scorecards -->
-    <div style='display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px;'>
-      ${gamePillsHtml}
-    </div>
+    ${gamePillsHtml ? `<div style='display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px;'>${gamePillsHtml}</div>` : ''}
 
-    <!-- Key Upsets Section -->
-    <div style='background:#fef2f2; border:1px solid #fecaca; border-radius:6px; padding:10px 12px; margin-bottom:12px;'>
+    <div style='background:#fef2f2; border:1px solid #fecaca; border-radius:6px; padding:10px 12px; margin-bottom:${storiesHtml ? '12px' : '0'};'>
       <div style='font-size:11px; font-weight:bold; color:#991b1b; text-transform:uppercase; margin-bottom:4px;'>💥 Sunday Underdog Bite & Bracket Busters</div>
       <ul style='margin:0; padding-left:18px; font-size:12px; line-height:1.5;'>
         ${upsetsHtml}
       </ul>
     </div>
 
-    <!-- Scraped NFL News Wire -->
-    <div style='background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:10px 12px;'>
+    ${storiesHtml ? `<div style='background:#f8fafc; border:1px solid #e2e8f0; border-radius:6px; padding:10px 12px;'>
       <div style='font-size:11px; font-weight:bold; color:#0f766e; text-transform:uppercase; margin-bottom:4px;'>📰 Live Scraped NFL Headlines</div>
       <ul style='margin:0; padding-left:18px; font-size:11px; line-height:1.4;'>
         ${storiesHtml}
       </ul>
-    </div>
+    </div>` : ''}
   </div>
 </div>`;
 }

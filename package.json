@@ -3,20 +3,21 @@
   "description": "Open-source NFL Pick'em Football Pool fundraiser built for Little Leagues and youth sports non-profits to raise money for umpire and referee protective equipment.",
   "license": "MIT",
   "private": false,
-  "version": "0.1.0-alpha.1",
+  "version": "1.0.1",
   "type": "module",
   "scripts": {
-    "dev": "tsx server.ts",
-    "start": "tsx server.ts",
-    "build": "vite build",
+    "dev": "tsx watch --ignore ./data/** --ignore ./data --ignore ./dist --ignore ./dist-server server.ts",
+    "start": "node dist-server/server.cjs",
+    "start:dev": "tsx server.ts",
+    "build": "vite build && esbuild server.ts --bundle --platform=node --format=cjs --packages=external --sourcemap --outfile=dist-server/server.cjs",
+    "mobile:sync": "npm --prefix ../Branham-Hills-Mobile-Packaging/umpire-pool run sync",
+    "test:rules": "tsx scripts/verify-pick-rules-e2e.ts",
+    "test:clock": "tsx scripts/test-season-clock-replay.ts",
     "preview": "vite preview",
-    "clean": "rm -rf dist server.js",
+    "clean": "node -e \"const fs=require('fs');['dist','dist-server'].forEach(d=>fs.rmSync(d,{recursive:true,force:true}))\"",
     "lint": "tsc --noEmit"
   },
   "dependencies": {
-    "@capacitor/android": "^8.6.3",
-    "@capacitor/cli": "^8.6.3",
-    "@capacitor/core": "^8.6.3",
     "@google/genai": "^2.4.0",
     "@tailwindcss/vite": "^4.3.3",
     "@vitejs/plugin-react": "^6.1.1",
@@ -29,8 +30,7 @@
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
     "react": "^19.0.1",
-    "react-dom": "^19.0.1",
-    "vite": "8.3.4"
+    "react-dom": "^19.0.1"
   },
   "devDependencies": {
     "@types/express": "^4.17.21",
@@ -41,6 +41,7 @@
     "esbuild": "^0.28.0",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vite": "8.3.4"
   }
 }

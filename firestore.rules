@@ -1,0 +1,272 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model & Security Architecture (Umpire Pool Fundraiser)
+// ===============================================================
+//
+// Architectural Context (Zero-Login 1-Tap Contender Model):
+//   Both web contenders and the local Express/Master-Clock sync server
+//   (server.ts via src/lib/firebase-client.ts) operate without Firebase
+//   Authentication sessions (request.auth == null). Access control is
+//   therefore enforced via strict root default-deny, explicit collection
+//   and singleton-ID allowlists, strict schema validation (hasOnly),
+//   CEL type enforcement, size/DoS bounds, and delete lockdowns.
+//
+// Collection: picks
+// Document ID: {contenderName} (string, 2..40 chars, including Vegas Bot / "Elvis")
+// Operations: get, list, create, update (delete strictly forbidden)
+// Fields:
+//   - contenderName: string (optional on partial merge, must equal doc ID)
+//   - picks: map (optional on partial merge, max 20 entries: gameNumber -> team)
+//   - tiebreaker: int | float | string (optional, 0..500 or string <= 10 chars)
+//   - submittedAt: string (optional, ISO/display timestamp, max 100 chars)
+//   - week: int (optional, 1..25 covering regular season & postseason)
+//   - autoDefaultGames: list (optional, max 20 game numbers)
+//   - isAutoDefaultTiebreaker: bool (optional)
+//
+// Collection: messages
+// Document ID: {messageId} (string, 3..80 chars, e.g. "msg-1733800000000-abcde")
+// Operations: get, list, create, update, delete (delete allowed for moderation)
+// Fields:
+//   - id: string (required, immutable, must equal messageId)
+//   - sender: string (required, 1..50 chars)
+//   - text: string (required, 1..2000 chars)
+//   - timestamp: string (optional, max 60 chars)
+//   - role: string (optional, enum: 'admin' | 'consultant' | 'player' | 'legend')
+//
+// Collection: metadata
+// Document ID: {docId} in ['games', 'players', 'dispatches', 'fines',
+//              'messages', 'sundayStandings', 'clockLedger',
+//              'seasonHistory', 'setupConfig']
+// Operations: get, create, update (list and delete strictly forbidden)
+// Fields (per singleton docId):
+//   - games: { games: list (<=30), lastUpdated?: string (<=100) }
+//   - players: { players: list (<=200), lastUpdated?: string (<=100) }
+//   - dispatches: { dispatches: list (<=100), lastUpdated?: string (<=100) }
+//   - fines: { fines: list (<=500), lastUpdated?: string (<=100) }
+//   - messages: { messages: list (<=5000), lastUpdated?: string (<=100) }
+//   - sundayStandings: { sundayStandings: map (<=30), lastUpdated?: string (<=100) }
+//   - clockLedger: { lastTickIso?: string (<=100), ticksCount?: number (>=0),
+//                    lastPhase?: string (<=100), completedEvents: map (<=500) }
+//   - seasonHistory: { compiledWeeks?: list (<=30), lockedWeeks?: list (<=30),
+//                      records: map (<=200), lastCompiledAt?: string (<=500),
+//                      lastAuditedAt?: string (<=500) }
+//   - setupConfig: map (1..40 top-level configuration keys)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+        (isAuthenticated() && request.resource.data.uid == request.auth.uid);
+    }
+
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+        request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidOptionalStringField(data, field, minLen, maxLen) {
+      return !(field in data) || isValidString(data[field], minLen, maxLen);
+    }
+
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    function isValidMapSize(val, maxSize) {
+      return val is map && val.size() <= maxSize;
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in BOTH create and update rules)
+    // ===============================================================
+
+    function isValidContenderId(contenderName) {
+      return contenderName is string &&
+        contenderName.size() >= 2 &&
+        contenderName.size() <= 40;
+    }
+
+    function isValidTiebreakerValue(val) {
+      return (val is string && val.size() <= 10) ||
+        ((val is int || val is float) && val >= 0 && val <= 500);
+    }
+
+    function isValidPickDoc(contenderName, data) {
+      return isValidContenderId(contenderName) &&
+        data is map &&
+        data.size() >= 1 &&
+        hasOnlyAllowedFields(data, [
+          'contenderName',
+          'picks',
+          'tiebreaker',
+          'submittedAt',
+          'week',
+          'autoDefaultGames',
+          'isAutoDefaultTiebreaker'
+        ]) &&
+        (!('contenderName' in data) || (data.contenderName is string && data.contenderName == contenderName)) &&
+        (!('picks' in data) || isValidMapSize(data.picks, 20)) &&
+        (!('tiebreaker' in data) || isValidTiebreakerValue(data.tiebreaker)) &&
+        isValidOptionalStringField(data, 'submittedAt', 0, 100) &&
+        (!('week' in data) || (data.week is int && data.week >= 1 && data.week <= 25)) &&
+        (!('autoDefaultGames' in data) || isValidList(data.autoDefaultGames, 20)) &&
+        (!('isAutoDefaultTiebreaker' in data) || data.isAutoDefaultTiebreaker is bool);
+    }
+
+    function isValidMessageId(messageId) {
+      return messageId is string &&
+        messageId.size() >= 3 &&
+        messageId.size() <= 80;
+    }
+
+    function isValidChatMessage(messageId, data) {
+      return isValidMessageId(messageId) &&
+        data is map &&
+        hasRequiredFields(data, ['id', 'sender', 'text']) &&
+        hasOnlyAllowedFields(data, ['id', 'sender', 'text', 'timestamp', 'role']) &&
+        data.id is string &&
+        data.id == messageId &&
+        isValidString(data.sender, 1, 50) &&
+        isValidString(data.text, 1, 2000) &&
+        isValidOptionalStringField(data, 'timestamp', 0, 60) &&
+        (!('role' in data) || data.role in ['admin', 'consultant', 'player', 'legend']);
+    }
+
+    function isAllowedMetadataDoc(docId) {
+      return docId in [
+        'games',
+        'players',
+        'dispatches',
+        'fines',
+        'messages',
+        'sundayStandings',
+        'clockLedger',
+        'seasonHistory',
+        'setupConfig'
+      ];
+    }
+
+    function isValidMetadataDoc(docId, data) {
+      return isAllowedMetadataDoc(docId) &&
+        data is map &&
+        data.size() >= 1 &&
+        data.size() <= 40 &&
+        (
+          (docId == 'games' &&
+            hasRequiredFields(data, ['games']) &&
+            hasOnlyAllowedFields(data, ['games', 'lastUpdated']) &&
+            isValidList(data.games, 30) &&
+            isValidOptionalStringField(data, 'lastUpdated', 0, 100)) ||
+          (docId == 'players' &&
+            hasRequiredFields(data, ['players']) &&
+            hasOnlyAllowedFields(data, ['players', 'lastUpdated']) &&
+            isValidList(data.players, 200) &&
+            isValidOptionalStringField(data, 'lastUpdated', 0, 100)) ||
+          (docId == 'dispatches' &&
+            hasRequiredFields(data, ['dispatches']) &&
+            hasOnlyAllowedFields(data, ['dispatches', 'lastUpdated']) &&
+            isValidList(data.dispatches, 100) &&
+            isValidOptionalStringField(data, 'lastUpdated', 0, 100)) ||
+          (docId == 'fines' &&
+            hasRequiredFields(data, ['fines']) &&
+            hasOnlyAllowedFields(data, ['fines', 'lastUpdated']) &&
+            isValidList(data.fines, 500) &&
+            isValidOptionalStringField(data, 'lastUpdated', 0, 100)) ||
+          (docId == 'messages' &&
+            hasRequiredFields(data, ['messages']) &&
+            hasOnlyAllowedFields(data, ['messages', 'lastUpdated']) &&
+            isValidList(data.messages, 5000) &&
+            isValidOptionalStringField(data, 'lastUpdated', 0, 100)) ||
+          (docId == 'sundayStandings' &&
+            hasRequiredFields(data, ['sundayStandings']) &&
+            hasOnlyAllowedFields(data, ['sundayStandings', 'lastUpdated']) &&
+            isValidMapSize(data.sundayStandings, 30) &&
+            isValidOptionalStringField(data, 'lastUpdated', 0, 100)) ||
+          (docId == 'clockLedger' &&
+            hasRequiredFields(data, ['completedEvents']) &&
+            hasOnlyAllowedFields(data, ['lastTickIso', 'ticksCount', 'lastPhase', 'completedEvents']) &&
+            isValidMapSize(data.completedEvents, 500) &&
+            isValidOptionalStringField(data, 'lastTickIso', 0, 100) &&
+            isValidOptionalStringField(data, 'lastPhase', 0, 100) &&
+            (!('ticksCount' in data) || ((data.ticksCount is int || data.ticksCount is float) && data.ticksCount >= 0))) ||
+          (docId == 'seasonHistory' &&
+            hasRequiredFields(data, ['records']) &&
+            hasOnlyAllowedFields(data, ['compiledWeeks', 'lockedWeeks', 'records', 'lastCompiledAt', 'lastAuditedAt']) &&
+            isValidMapSize(data.records, 200) &&
+            (!('compiledWeeks' in data) || isValidList(data.compiledWeeks, 30)) &&
+            (!('lockedWeeks' in data) || isValidList(data.lockedWeeks, 30)) &&
+            isValidOptionalStringField(data, 'lastCompiledAt', 0, 500) &&
+            isValidOptionalStringField(data, 'lastAuditedAt', 0, 500)) ||
+          (docId == 'setupConfig' &&
+            isValidMapSize(data, 40))
+        );
+    }
+
+    // ===============================================================
+    // Collection Match Rules
+    // ===============================================================
+
+    // 1. Contender Pick Sheets (Zero-login 1-tap submissions & server sync)
+    match /picks/{contenderName} {
+      allow get, list: if true;
+      allow create: if isValidPickDoc(contenderName, request.resource.data);
+      allow update: if isValidPickDoc(contenderName, request.resource.data);
+      allow delete: if false;
+    }
+
+    // 2. Locker Room Chat Messages (Season-long chat & moderation delete)
+    match /messages/{messageId} {
+      allow get, list: if true;
+      allow create: if isValidChatMessage(messageId, request.resource.data);
+      allow update: if isValidChatMessage(messageId, request.resource.data) &&
+        areImmutableFieldsUnchanged(['id']);
+      allow delete: if isValidMessageId(messageId);
+    }
+
+    // 3. Authoritative Pool Metadata Singletons (Server & UI state sync)
+    match /metadata/{docId} {
+      allow get: if isAllowedMetadataDoc(docId);
+      allow list: if false;
+      allow create: if isValidMetadataDoc(docId, request.resource.data);
+      allow update: if isValidMetadataDoc(docId, request.resource.data);
+      allow delete: if false;
+    }
+
+    // 4. Root Default Deny (Blocks all unknown collections, subcollections & paths)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

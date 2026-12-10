@@ -38,8 +38,17 @@ async function generateAiCommishRecap(params: {
 }): Promise<string | null> {
   const apiKey = (typeof process !== 'undefined' && process.env?.GEMINI_API_KEY)
     ? process.env.GEMINI_API_KEY
-    : (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GEMINI_API_KEY) || '';
+    : '';
   if (!apiKey) return null;
+
+  const withGeminiTimeout = <T,>(promise: Promise<T>, ms: number): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Gemini generateContent timed out after ${ms}ms`)), ms);
+      promise.then(
+        val => { clearTimeout(timer); resolve(val); },
+        err => { clearTimeout(timer); reject(err); }
+      );
+    });
 
   try {
     const client = new GoogleGenAI({ apiKey });
@@ -81,15 +90,21 @@ Do NOT wrap the output in markdown code blocks (\`\`\`html). Output clean, raw H
 
     let response;
     try {
-      response = await client.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: prompt
-      });
+      response = await withGeminiTimeout(
+        client.models.generateContent({
+          model: 'gemini-3.8-flash',
+          contents: prompt
+        }),
+        15000
+      );
     } catch (err38: any) {
-      response = await client.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt
-      });
+      response = await withGeminiTimeout(
+        client.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: prompt
+        }),
+        15000
+      );
     }
 
     const text = response.text ? response.text.trim() : null;
