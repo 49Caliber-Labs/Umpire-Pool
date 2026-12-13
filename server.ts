@@ -730,6 +730,7 @@ let poolState: PoolStorageState = loadPoolState();
 
 // Active Google OAuth Bearer Token stored in-memory (never persisted to disk per security constraints)
 let activeGoogleToken: string | null = null;
+const inFlightGmailDraftKeys = new Set<string>();
 
 // Autonomous Gmail Draft Creator via Google Workspace API
 export async function createServerGmailDraft(
@@ -1097,13 +1098,33 @@ export async function syncNflTeamRecordsAndOdds(targetWeek?: number): Promise<{
 }
 
 // Autonomous Gmail Draft Stager via Google Workspace API for all 3 weekly triggers
-export async function stageDispatchToGmail(dispatch: WeeklyDispatch): Promise<{
+export async function stageDispatchToGmail(
+  dispatch: WeeklyDispatch,
+  options: { force?: boolean } = {}
+): Promise<{
   success: boolean;
   id?: string;
   url?: string;
   error?: string;
   status: string;
 }> {
+  const wk = dispatch.week || dispatch.weekNumber || poolState.games?.[0]?.week || 1;
+  const draftLedgerKey = `gmail-drafted-${dispatch.type}-week-${wk}`;
+  const inFlightKey = `${dispatch.id || dispatch.type}-week-${wk}`;
+
+  if (!options.force) {
+    if (dispatch.status === 'drafted' && dispatch.draftId) {
+      return { success: true, id: dispatch.draftId, url: dispatch.draftUrl, status: 'already_drafted' };
+    }
+    if (poolState.clockLedger?.completedEvents?.[draftLedgerKey] && dispatch.draftId) {
+      return { success: true, id: dispatch.draftId, url: dispatch.draftUrl, status: 'already_drafted' };
+    }
+  }
+
+  if (inFlightGmailDraftKeys.has(inFlightKey)) {
+    return { success: false, error: 'draft_in_progress', status: 'in_progress' };
+  }
+
   const adminEmail = poolState.poolConfig?.adminEmail || poolState.players.find(p => p.role === 'admin')?.email || '';
   const activeContenderEmails = Array.from(new Set(
     (poolState.players || [])
@@ -1112,27 +1133,38 @@ export async function stageDispatchToGmail(dispatch: WeeklyDispatch): Promise<{
   ));
 
   if (activeGoogleToken && adminEmail) {
-    const res = await createServerGmailDraft(
-      activeGoogleToken,
-      adminEmail,
-      activeContenderEmails,
-      dispatch.subject || dispatch.title,
-      dispatch.body_html || dispatch.content || ''
-    );
-    if (res.success) {
-      dispatch.draftId = res.id;
-      dispatch.draftUrl = res.url;
-      dispatch.status = 'drafted';
-      console.log(`[Master Clock] ✓ Stage complete: Draft successfully placed into Gmail Drafts for ${dispatch.title} (ID: ${res.id})`);
-      return { success: true, id: res.id, url: res.url, status: 'drafted' };
-    } else {
-      dispatch.status = 'pending';
-      console.warn(`[Master Clock] Gmail API token notice: ${res.error}. Flagged ready for browser auto-draft.`);
-      return { success: false, error: res.error, status: 'token_error' };
+    inFlightGmailDraftKeys.add(inFlightKey);
+    try {
+      const res = await createServerGmailDraft(
+        activeGoogleToken,
+        adminEmail,
+        activeContenderEmails,
+        dispatch.subject || dispatch.title,
+        dispatch.body_html || dispatch.content || ''
+      );
+      if (res.success) {
+        dispatch.draftId = res.id;
+        dispatch.draftUrl = res.url;
+        dispatch.status = 'drafted';
+        if (poolState.clockLedger?.completedEvents) {
+          poolState.clockLedger.completedEvents[draftLedgerKey] = new Date().toISOString();
+        }
+        console.log(`[Master Clock] ✓ Stage complete: Draft successfully placed into Gmail Drafts for ${dispatch.title} (ID: ${res.id})`);
+        return { success: true, id: res.id, url: res.url, status: 'drafted' };
+      } else {
+        if (res.error && /401|unauthenticated|invalid credentials/i.test(res.error)) {
+          activeGoogleToken = null;
+        }
+        dispatch.status = 'pending';
+        console.warn(`[Master Clock] Gmail API token notice: ${res.error}. Flagged ready for manual Gmail draft.`);
+        return { success: false, error: res.error, status: 'token_error' };
+      }
+    } finally {
+      inFlightGmailDraftKeys.delete(inFlightKey);
     }
   } else {
     dispatch.status = 'pending';
-    console.log(`[Master Clock] Server token not registered yet; dispatch flagged for browser auto-draft.`);
+    console.log(`[Master Clock] Server token not registered yet; dispatch flagged ready for manual Gmail draft.`);
     return { success: false, error: 'awaiting_token', status: 'awaiting_token' };
   }
 }
@@ -1290,9 +1322,28 @@ export async function executeSundayNightSequence(activeWeek: number): Promise<{
 // MASTER TIMECLOCK ENGINE & DECOUPLED TRIGGER CONTROLLER
 // =============================================================
 const CLOCK_INTERVAL_MS = 30000; // 30-second heartbeat
+const MIN_CLIENT_PULSE_INTERVAL_MS = 20000;
 let masterClockTimer: NodeJS.Timeout | null = null;
+let isClockTickRunning = false;
+let activeClockTickPromise: Promise<void> | null = null;
+let lastCompletedClockTickMs = 0;
 
-export async function runMasterClockTick(): Promise<void> {
+export function runMasterClockTick(): Promise<void> {
+  if (activeClockTickPromise) {
+    return activeClockTickPromise;
+  }
+  activeClockTickPromise = executeMasterClockTickInternal().finally(() => {
+    activeClockTickPromise = null;
+    lastCompletedClockTickMs = Date.now();
+  });
+  return activeClockTickPromise;
+}
+
+async function executeMasterClockTickInternal(): Promise<void> {
+  if (isClockTickRunning) {
+    return;
+  }
+  isClockTickRunning = true;
   try {
     const games = poolState.games || [];
     if (games.length === 0) return;
@@ -1372,6 +1423,11 @@ export async function runMasterClockTick(): Promise<void> {
         }
       } catch (_) {}
     }
+
+    // Re-evaluate pulse with latest scraped game statuses & swing schedule adjustments
+    const refreshedGames = poolState.games || games;
+    const livePulse = evaluateLeaguePulse(refreshedGames);
+    poolState.clockLedger.lastPhase = livePulse.phase;
 
     // -------------------------------------------------------------
     // TRIGGER 0: Autonomous NFL Team Win-Loss Records & Lines Sync
@@ -1528,30 +1584,49 @@ export async function runMasterClockTick(): Promise<void> {
     // - Sunday Night Recap: Generated on SNF_FINAL or Sunday 8:30 PM PST
     // - Tuesday Final: Generated on MNF_FINAL or Tuesday 00:00 PST
     // -------------------------------------------------------------
-    const commitDispatch = (dispatch: WeeklyDispatch) => {
+    const commitDispatch = (dispatch: WeeklyDispatch, options: { allowOverwrite?: boolean } = {}) => {
       const existingIdx = poolState.dispatches.findIndex(d =>
-        (dispatch.id && d.id === dispatch.id) ||
-        (d.type === dispatch.type && (d.week === dispatch.week || d.weekNumber === dispatch.weekNumber))
+        d.type === dispatch.type && (d.week === dispatch.week || d.weekNumber === dispatch.weekNumber)
       );
       if (existingIdx >= 0) {
+        if (!options.allowOverwrite) {
+          console.log(`[Master Clock] 🛡️ Dispatch Guard: ${dispatch.type} dispatch for Week ${dispatch.week || dispatch.weekNumber} already exists. Refusing automated overwrite.`);
+          return false;
+        }
         poolState.dispatches[existingIdx] = dispatch;
       } else {
+        const wNum = dispatch.week || dispatch.weekNumber || activeWeek;
+        if (dispatch.id === `dispatch-${dispatch.type}`) {
+          dispatch.id = `dispatch-${dispatch.type}-week-${wNum}`;
+        }
         poolState.dispatches.unshift(dispatch);
       }
+      return true;
     };
 
     // Respect league dispatchCadence (1 = Tuesday only, 2 = Sunday + Tuesday, 3 = Friday + Sunday + Tuesday)
     const dispatchCadence = poolState.poolConfig?.dispatchCadence || 1;
 
-    // 2A: Friday Night Wire (TNF Final OR Scheduled Friday Time) - Only if cadence === 3 and contenders have submitted picks
+    // 2A: Friday Night Wire (TNF Final OR Scheduled Friday Time — strictly before Sunday/Monday games start) - Only if cadence === 3 and contenders have submitted picks
     const fridayKey = `auto-dispatch-friday-week-${activeWeek}`;
-    const shouldTriggerFriday = dispatchCadence === 3 && hasAnyHumanPicks && (pulse.tnfFinal || pulse.phase === 'TNF_FINAL' || isFridayCalendarTrigger) && !poolState.clockLedger.completedEvents[fridayKey];
+    const hasSundayOrMondayStarted = refreshedGames.some(g => {
+      const d = (g.day || '').trim().toLowerCase();
+      const isSunOrLater = d.startsWith('sun') || d.startsWith('mon') || d.startsWith('tue') || Boolean(g.isSNF) || Boolean(g.isMNF);
+      return isSunOrLater && (g.status === 'in_progress' || g.status === 'delayed' || g.status === 'final');
+    });
+    const shouldTriggerFriday =
+      dispatchCadence === 3 &&
+      hasAnyHumanPicks &&
+      !hasSundayOrMondayStarted &&
+      !livePulse.allGamesFinal &&
+      (livePulse.tnfFinal || livePulse.phase === 'TNF_FINAL' || isFridayCalendarTrigger) &&
+      !poolState.clockLedger.completedEvents[fridayKey];
     if (shouldTriggerFriday) {
       console.log(`[Master Clock] ⏰ Trigger: Auto-generating Friday Night Wire for Week ${activeWeek}...`);
       const dispatch = await buildVibrantWeeklyDispatch(
         'friday',
         activeWeek,
-        games,
+        refreshedGames,
         poolState.players,
         poolState.picks,
         poolState.seasonHistory,
@@ -1568,9 +1643,19 @@ export async function runMasterClockTick(): Promise<void> {
       console.log(`[Master Clock] ✓ Friday Night Wire generated, published & staged to Gmail.`);
     }
 
-    // 2B: Synchronized Sunday Night Sequence (SNF Final OR Scheduled Sunday Time with live games completed) - Only if cadence >= 2
+    // 2B: Synchronized Sunday Night Sequence (SNF Final OR Scheduled Sunday Time — strictly before MNF starts/finishes) - Only if cadence >= 2
     const sundayKey = `auto-dispatch-sunday-week-${activeWeek}`;
-    const shouldTriggerSunday = dispatchCadence >= 2 && (pulse.snfFinal || pulse.phase === 'SNF_FINAL' || (isSundayCalendarTrigger && pulse.finalGames >= 10)) && !poolState.clockLedger.completedEvents[sundayKey];
+    const hasMnfStartedOrFinished = Boolean(
+      livePulse.allGamesFinal ||
+      livePulse.mnfFinal ||
+      livePulse.phase === 'MNF_LIVE' ||
+      livePulse.phase === 'MNF_FINAL'
+    );
+    const shouldTriggerSunday =
+      dispatchCadence >= 2 &&
+      !hasMnfStartedOrFinished &&
+      (livePulse.snfFinal || livePulse.phase === 'SNF_FINAL' || (isSundayCalendarTrigger && livePulse.finalGames >= 10)) &&
+      !poolState.clockLedger.completedEvents[sundayKey];
     if (shouldTriggerSunday) {
       console.log(`[Master Clock] ⏰ Trigger: Starting Synchronized Sunday Night Sequence for Week ${activeWeek}...`);
       await executeSundayNightSequence(activeWeek);
@@ -1580,19 +1665,16 @@ export async function runMasterClockTick(): Promise<void> {
     // TRIGGER 2C & 3: SYNCHRONIZED TUESDAY UNIFIED PIPELINE ("ONE BUILD")
     // Single Deterministic Reset Switch:
     // Triggers once the clock rolls past Monday Night at Midnight (Tuesday 00:00 PST onwards)
-    // OR whenever Monday Night Football has officially concluded.
-    // Zero magic numbers, zero bye-week count traps, zero artificial 7 AM locks.
-    // Guarded to only fire if the active week's games have commenced (not a fresh scheduled slate),
-    // preventing any premature rollover on fresh incoming weeks.
+    // when all playable games are settled.
     // -------------------------------------------------------------
     const tuesdayKey = `auto-dispatch-tuesday-week-${activeWeek}`;
     const advanceKey = `auto-advance-week-${activeWeek}`;
-    const rolloverDeadlineMs = getDynamicRolloverDeadlineMs(games, activeWeek);
+    const rolloverDeadlineMs = getDynamicRolloverDeadlineMs(refreshedGames, activeWeek);
     const isPastRolloverDeadline = rolloverDeadlineMs !== null
       ? Date.now() >= rolloverDeadlineMs
-      : (pstDay === 'Tue' && !games.some(g => g.day === 'Wed' && g.status === 'scheduled'));
-    const allPlayableSettled = games.length > 0 && games.every(g => g.status === 'final' || isGameNonPlayable(g));
-    const hasActiveWeekCommenced = games.some(g => g.status === 'final' || g.status === 'in_progress');
+      : (pstDay === 'Tue' && !refreshedGames.some(g => g.day === 'Wed' && g.status === 'scheduled'));
+    const allPlayableSettled = refreshedGames.length > 0 && refreshedGames.every(g => g.status === 'final' || isGameNonPlayable(g));
+    const hasActiveWeekCommenced = refreshedGames.some(g => g.status === 'final' || g.status === 'in_progress');
     const shouldTriggerTuesdayCycle = hasActiveWeekCommenced && allPlayableSettled && isPastRolloverDeadline &&
       (!poolState.clockLedger.completedEvents[tuesdayKey] || !poolState.clockLedger.completedEvents[advanceKey]);
 
@@ -1603,6 +1685,8 @@ export async function runMasterClockTick(): Promise<void> {
 
   } catch (err: any) {
     console.error('[Master Clock] Error during tick:', err.message);
+  } finally {
+    isClockTickRunning = false;
   }
 }
 
@@ -1625,6 +1709,30 @@ app.post('/api/admin/refresh-team-records', async (req, res) => {
   const targetWeek = req.body?.week ? Number(req.body.week) : (poolState.games[0]?.week || 4);
   const result = await syncNflTeamRecordsAndOdds(targetWeek);
   res.json(result);
+});
+
+// Request-driven Master Clock pulse so Cloud Run scale-to-zero / idle CPU throttling never stalls dispatches or midnight rollover
+app.post('/api/clock/pulse', async (_req, res) => {
+  try {
+    const nowMs = Date.now();
+    const shouldRun =
+      Boolean(activeClockTickPromise) ||
+      nowMs - lastCompletedClockTickMs >= MIN_CLIENT_PULSE_INTERVAL_MS;
+    if (shouldRun) {
+      await runMasterClockTick();
+    }
+    res.json({
+      success: true,
+      skippedRecent: !shouldRun,
+      games: poolState.games,
+      dispatches: poolState.dispatches,
+      seasonHistory: poolState.seasonHistory,
+      picks: poolState.picks,
+      lastUpdated: poolState.lastUpdated
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || 'Clock pulse failed' });
+  }
 });
 
 // Authoritative Live NFL Week & Calendar Detector (Anchored to NFL Regular Season Calendar + Live ESPN Verification)
@@ -2117,23 +2225,19 @@ const handleGenerateDispatchEndpoint = async (req: express.Request, res: express
     console.warn('[Score Ingestion Warning] Failed to update live scores before dispatch:', err?.message || err);
   }
 
-  const targetTuesdayWeek = activeWeek;
+  const isNextWeekBoard = poolState.games && poolState.games.length > 0 && poolState.games.every(g => g.status === 'scheduled');
+  const targetTuesdayWeek = isNextWeekBoard
+    ? (poolState.seasonHistory?.compiledWeeks && poolState.seasonHistory.compiledWeeks.length > 0
+        ? Math.max(...poolState.seasonHistory.compiledWeeks)
+        : (activeWeek > 1 ? activeWeek - 1 : 1))
+    : activeWeek;
 
-  // Tuesday trigger runs the complete unified pipeline: scoring -> crown -> freeze -> dispatch -> pick reset -> rollover
-  // (Only when not shuffling/rewriting)
-  if (type === 'tuesday' && !shuffle) {
-    const cycleRes = await executeTuesdayCyclePipeline(targetTuesdayWeek);
-    return res.json({
-      ...cycleRes,
-      success: true,
-      dispatch: cycleRes.dispatch,
-      draftResult: cycleRes.gmailDraftResult,
-      dispatches: poolState.dispatches,
-      dispatchesCount: poolState.dispatches.length
-    });
-  }
-
-  const effectiveDispatchWeek = type === 'tuesday' ? targetTuesdayWeek : activeWeek;
+  // DECOUPLED DISPATCH GENERATION RULE:
+  // Generating or rewriting a dispatch from the UI never runs executeTuesdayCyclePipeline,
+  // never freezes the vault, never wipes pick sheets, and never advances the week.
+  const effectiveDispatchWeek = (req.body?.weekNumber && typeof req.body.weekNumber === 'number' && req.body.weekNumber > 0)
+    ? req.body.weekNumber
+    : (type === 'tuesday' ? targetTuesdayWeek : activeWeek);
 
   let sundayReport: any = undefined;
   if (type === 'sunday') {
@@ -2164,7 +2268,9 @@ const handleGenerateDispatchEndpoint = async (req: express.Request, res: express
   } else {
     poolState.dispatches.unshift(dispatch);
   }
-  const draftResult = await stageDispatchToGmail(dispatch);
+  const draftResult = req.body?.autoDraft === true
+    ? await stageDispatchToGmail(dispatch)
+    : { success: false, status: 'preview_only' };
   await savePoolState(poolState, true);
   res.json({ success: true, dispatch, draftResult, dispatches: poolState.dispatches, dispatchesCount: poolState.dispatches.length });
 };
@@ -2172,35 +2278,18 @@ const handleGenerateDispatchEndpoint = async (req: express.Request, res: express
 app.post('/api/admin/clock-test-dispatch', handleGenerateDispatchEndpoint);
 app.post('/api/admin/generate-dispatch', handleGenerateDispatchEndpoint);
 
-// Endpoint to register active Google OAuth access token from client session & catch-up auto-draft
+// Endpoint to register active Google OAuth access token from client session
 app.post('/api/auth/google-token', async (req, res) => {
   const { token } = req.body || {};
   if (token && typeof token === 'string' && token.length > 10) {
     activeGoogleToken = token;
     console.log('[Auth] Google OAuth access token registered on backend for autonomous dispatch drafting.');
 
-    // Catch-up auto-draft: Automatically stage any dispatches that are pending drafting
-    const pendingDispatches = (poolState.dispatches || []).filter(d => 
-      (d.status === 'pending' || !d.draftId) && d.id !== 'dispatch-2012-classic'
-    );
-
-    const draftedList: string[] = [];
-    for (const d of pendingDispatches) {
-      const draftRes = await stageDispatchToGmail(d);
-      if (draftRes.success) {
-        draftedList.push(d.title || d.id);
-      }
-    }
-    if (draftedList.length > 0) {
-      await savePoolState(poolState, true);
-      console.log(`[Auth] Catch-up auto-draft completed for: ${draftedList.join(', ')}`);
-    }
-
-    return res.json({ 
-      success: true, 
-      hasToken: true, 
-      autoDrafted: draftedList, 
-      dispatches: poolState.dispatches 
+    return res.json({
+      success: true,
+      hasToken: true,
+      autoDrafted: [],
+      dispatches: poolState.dispatches
     });
   }
   return res.json({ success: false, hasToken: Boolean(activeGoogleToken) });
@@ -2209,7 +2298,7 @@ app.post('/api/auth/google-token', async (req, res) => {
 // Endpoint to draft a specific dispatch into Gmail directly
 app.post('/api/admin/draft-dispatch', async (req, res) => {
   try {
-    const { dispatchId = 'dispatch-sunday', token } = req.body || {};
+    const { dispatchId, week, type, token } = req.body || {};
     if (token && typeof token === 'string' && token.length > 10) {
       activeGoogleToken = token;
     }
@@ -2217,37 +2306,70 @@ app.post('/api/admin/draft-dispatch', async (req, res) => {
     if (!authToken) {
       return res.status(401).json({ success: false, error: 'Google authorization token required to draft to Gmail.' });
     }
-    const dispatch = poolState.dispatches.find(d => d.id === dispatchId || d.type === dispatchId || (dispatchId === 'sunday' && d.type === 'sunday'));
+
+    const requestedWeek = typeof week === 'number' && week > 0 ? week : undefined;
+    const dispatch = poolState.dispatches.find(d => {
+      const dWk = d.week || d.weekNumber;
+      if (dispatchId && d.id === dispatchId) {
+        return requestedWeek ? dWk === requestedWeek : true;
+      }
+      if (type && requestedWeek) {
+        return d.type === type && dWk === requestedWeek;
+      }
+      return false;
+    }) || (dispatchId ? poolState.dispatches.find(d => d.id === dispatchId) : undefined);
+
     if (!dispatch) {
-      return res.status(404).json({ success: false, error: 'Dispatch not found.' });
+      return res.status(404).json({ success: false, error: 'Target dispatch not found for the requested week.' });
     }
+
+    const dWk = dispatch.week || dispatch.weekNumber || poolState.games?.[0]?.week || 1;
+    const inFlightKey = `${dispatch.id || dispatch.type}-week-${dWk}`;
+    if (inFlightGmailDraftKeys.has(inFlightKey)) {
+      return res.status(429).json({ success: false, error: 'A Gmail draft for this dispatch is already being created.' });
+    }
+
     const adminEmail = poolState.poolConfig?.adminEmail || poolState.players.find(p => p.role === 'admin')?.email || '';
     const activeContenderEmails = (poolState.players || [])
       .filter(p => p.isActive !== false && !p.isElvis && p.email && p.email.includes('@'))
       .map(p => p.email);
 
-    const draftRes = await createServerGmailDraft(
-      authToken,
-      adminEmail,
-      activeContenderEmails,
-      dispatch.subject || dispatch.title,
-      dispatch.body_html || dispatch.content || ''
-    );
+    inFlightGmailDraftKeys.add(inFlightKey);
+    let draftRes: { success: boolean; id?: string; url?: string; error?: string };
+    try {
+      draftRes = await createServerGmailDraft(
+        authToken,
+        adminEmail,
+        activeContenderEmails,
+        dispatch.subject || dispatch.title,
+        dispatch.body_html || dispatch.content || ''
+      );
+    } finally {
+      inFlightGmailDraftKeys.delete(inFlightKey);
+    }
 
     if (!draftRes.success) {
+      if (draftRes.error && /401|unauthenticated|invalid credentials/i.test(draftRes.error)) {
+        activeGoogleToken = null;
+        return res.status(401).json({ success: false, error: draftRes.error });
+      }
       return res.status(500).json({ success: false, error: draftRes.error });
     }
 
     dispatch.status = 'drafted';
     dispatch.draftId = draftRes.id;
     dispatch.draftUrl = draftRes.url;
+    if (poolState.clockLedger?.completedEvents) {
+      poolState.clockLedger.completedEvents[`gmail-drafted-${dispatch.type}-week-${dWk}`] = new Date().toISOString();
+    }
     await savePoolState(poolState, true);
 
     return res.json({
       success: true,
       draftId: draftRes.id,
       draftUrl: draftRes.url,
-      dispatch
+      dispatch,
+      dispatches: poolState.dispatches
     });
   } catch (err: any) {
     console.error('[Admin] Error drafting dispatch:', err);
@@ -2575,22 +2697,41 @@ function normalizeIncomingDispatch(rawInput: any): WeeklyDispatch | null {
   const finalType: 'friday' | 'sunday' | 'tuesday' = validTypes.includes(dispatchType as any) ? (dispatchType as any) : 'sunday';
 
   const weekNum = parseInt(String(item.week || item.week_number || item.weekNumber || item.week_no || 2), 10) || 2;
-  const dispatchId = item.id || `dispatch-${finalType}-wk${weekNum}`;
+  const rawId = item.id ? String(item.id) : '';
+  const dispatchId = (!rawId || rawId === `dispatch-${finalType}`)
+    ? `dispatch-${finalType}-week-${weekNum}`
+    : rawId;
 
   const title = item.title || item.subject || item.heading || item.name || `Umpire Gear NFL Pool - Week ${weekNum} ${finalType.toUpperCase()} Dispatch`;
   const subtitle = item.subtitle || item.sub_heading || item.subHeading || `From the Desk of ${poolState.poolConfig?.adminName || 'Pool Admin'} • 1986 Umpire Tradition`;
-  const content = item.content || item.body || item.bodyText || item.text || item.dispatch_text || item.message || item.html || '';
+  const content = item.content || item.body_html || item.body || item.bodyText || item.text || item.dispatch_text || item.message || item.html || '';
   const consultantQuote = item.consultantQuote || item.consultant_quote || item.quote || item.word_of_wisdom || `"A champion eats steak on Tuesday; the rest of you can split the leftover cold pizza." — 1986 Umpire Pool Rulebook`;
 
-  if (!content && !title) return null;
+  if (!content && !title && !item.isPdfUpload) return null;
 
   return {
     id: String(dispatchId),
     type: finalType,
     week: weekNum,
+    weekNumber: weekNum,
     title: String(title),
     subtitle: String(subtitle),
     content: String(content),
+    ...(item.body_html ? { body_html: String(item.body_html) } : {}),
+    ...(item.subject ? { subject: String(item.subject) } : {}),
+    ...(item.preheader ? { preheader: String(item.preheader) } : {}),
+    ...(item.publishedAt ? { publishedAt: String(item.publishedAt) } : {}),
+    ...(item.isPublished !== undefined ? { isPublished: Boolean(item.isPublished) } : {}),
+    ...(item.adminNote ? { adminNote: String(item.adminNote) } : {}),
+    ...(item.podcastUrl ? { podcastUrl: String(item.podcastUrl) } : {}),
+    ...(item.podcastTitle ? { podcastTitle: String(item.podcastTitle) } : {}),
+    ...(item.isPdfUpload ? { isPdfUpload: Boolean(item.isPdfUpload) } : {}),
+    ...(item.pdfUrl ? { pdfUrl: String(item.pdfUrl) } : {}),
+    ...(item.imageUrl ? { imageUrl: String(item.imageUrl) } : {}),
+    ...(item.status ? { status: item.status } : {}),
+    ...(item.draftId ? { draftId: String(item.draftId) } : {}),
+    ...(item.draftUrl ? { draftUrl: String(item.draftUrl) } : {}),
+    ...(item.dispatch_type ? { dispatch_type: item.dispatch_type } : {}),
     consultantQuote: String(consultantQuote),
     timestamp: item.timestamp || new Date().toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })
   };
@@ -2752,6 +2893,7 @@ app.post('/api/picks', async (req, res) => {
       d => d.type === 'friday' && (d.week === activeWeek || d.weekNumber === activeWeek)
     );
     if (existingFridayIdx >= 0) {
+      const existing = poolState.dispatches[existingFridayIdx];
       const updatedFriday = await buildVibrantWeeklyDispatch(
         'friday',
         activeWeek,
@@ -2765,7 +2907,15 @@ app.post('/api/picks', async (req, res) => {
         false,
         poolState.poolConfig || DEFAULT_POOL_CONFIG
       );
-      poolState.dispatches[existingFridayIdx] = updatedFriday;
+      poolState.dispatches[existingFridayIdx] = {
+        ...updatedFriday,
+        id: existing.id || updatedFriday.id,
+        ...(existing.status === 'drafted' ? { status: 'drafted' } : {}),
+        ...(existing.draftId ? { draftId: existing.draftId } : {}),
+        ...(existing.draftUrl ? { draftUrl: existing.draftUrl } : {}),
+        ...(existing.podcastUrl ? { podcastUrl: existing.podcastUrl } : {}),
+        ...(existing.podcastTitle ? { podcastTitle: existing.podcastTitle } : {})
+      };
     }
   } catch (e) {}
 
@@ -3353,11 +3503,16 @@ app.post('/api/games/sync-scores', async (req, res) => {
       autoCompileWeekResults(targetWeek);
     }
 
+    // Evaluate Master Clock triggers during score syncs so Cloud Run idle throttling never misses dispatches or midnight rollover
+    await runMasterClockTick();
+
     res.json({
       success: result.success,
       changedCount: result.changedCount,
       finalCount: result.finalCount,
       games: poolState.games,
+      dispatches: poolState.dispatches,
+      picks: poolState.picks,
       seasonHistory: poolState.seasonHistory
     });
   } catch (err: any) {

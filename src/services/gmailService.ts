@@ -79,47 +79,22 @@ export const syncGoogleAuthWithServer = async (token?: string): Promise<{ succes
       const data = await res.json();
       return data;
     }
+    if (res.status === 401 || res.status === 403) {
+      setCachedAccessToken(null);
+    }
   } catch (e) {}
   return { success: false, hasToken: false };
 };
 
 /**
- * Attempts a silent background token acquisition via Google Identity Services without showing a popup
+ * Synchronizes any already-cached Google token with the backend server without ever invoking silent OAuth popups
  */
 export const trySilentGoogleAuth = async (): Promise<string | null> => {
   if (cachedAccessToken) {
     await syncGoogleAuthWithServer(cachedAccessToken);
     return cachedAccessToken;
   }
-  if (typeof window === 'undefined' || !(window as any).google?.accounts?.oauth2 || !firebaseConfig?.oAuthClientId) {
-    return null;
-  }
-  try {
-    const token = await new Promise<string | null>((resolve) => {
-      try {
-        const client = (window as any).google.accounts.oauth2.initTokenClient({
-          client_id: firebaseConfig.oAuthClientId,
-          scope: ALL_SCOPES,
-          callback: (tokenResponse: any) => {
-            if (tokenResponse?.access_token) {
-              setCachedAccessToken(tokenResponse.access_token);
-              syncGoogleAuthWithServer(tokenResponse.access_token);
-              resolve(tokenResponse.access_token);
-            } else {
-              resolve(null);
-            }
-          },
-          error_callback: () => resolve(null)
-        });
-        client.requestAccessToken({ prompt: '' });
-      } catch (err) {
-        resolve(null);
-      }
-    });
-    return token;
-  } catch (e) {
-    return null;
-  }
+  return null;
 };
 
 /**
@@ -142,7 +117,7 @@ export const initGmailAuth = (
           if (user && cachedAccessToken) {
             if (onSuccess) onSuccess(user, cachedAccessToken);
           } else if (!user) {
-            cachedAccessToken = null;
+            setCachedAccessToken(null);
             if (onSignedOut) onSignedOut();
           }
         } catch (e) {
@@ -164,7 +139,7 @@ export const initGmailAuth = (
  * Clear cached in-memory access token
  */
 export const clearCachedToken = () => {
-  cachedAccessToken = null;
+  setCachedAccessToken(null);
   currentUser = null;
 };
 
@@ -174,7 +149,7 @@ export const clearCachedToken = () => {
  */
 export const signInWithGoogle = async (forcePrompt = false): Promise<{ user: User | null; token: string }> => {
   if (forcePrompt) {
-    cachedAccessToken = null;
+    setCachedAccessToken(null);
   }
 
   if (cachedAccessToken) {
@@ -259,7 +234,7 @@ export const signOutGoogle = async () => {
   try {
     await signOut(auth);
   } catch (e) {}
-  cachedAccessToken = null;
+  setCachedAccessToken(null);
   currentUser = null;
 };
 
@@ -331,8 +306,8 @@ export const createGmailDraft = async (params: {
   });
 
   if (!response.ok) {
-    if (response.status === 401) {
-      cachedAccessToken = null;
+    if (response.status === 401 || response.status === 403) {
+      setCachedAccessToken(null);
     }
     const errData = await response.json().catch(() => ({}));
     const message = errData.error?.message || `Gmail API error (${response.status})`;
@@ -395,8 +370,8 @@ export const sendGmailMessage = async (params: {
   });
 
   if (!response.ok) {
-    if (response.status === 401) {
-      cachedAccessToken = null;
+    if (response.status === 401 || response.status === 403) {
+      setCachedAccessToken(null);
     }
     const errData = await response.json().catch(() => ({}));
     const message = errData.error?.message || `Gmail API send error (${response.status})`;
