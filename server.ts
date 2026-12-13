@@ -2309,15 +2309,11 @@ app.post('/api/admin/draft-dispatch', async (req, res) => {
 
     const requestedWeek = typeof week === 'number' && week > 0 ? week : undefined;
     const dispatch = poolState.dispatches.find(d => {
-      const dWk = d.week || d.weekNumber;
-      if (dispatchId && d.id === dispatchId) {
-        return requestedWeek ? dWk === requestedWeek : true;
-      }
-      if (type && requestedWeek) {
-        return d.type === type && dWk === requestedWeek;
-      }
-      return false;
-    }) || (dispatchId ? poolState.dispatches.find(d => d.id === dispatchId) : undefined);
+      if (dispatchId && d.id !== dispatchId) return false;
+      if (type && d.type !== type) return false;
+      if (requestedWeek && (d.week || d.weekNumber) !== requestedWeek) return false;
+      return Boolean(dispatchId || (type && requestedWeek));
+    });
 
     if (!dispatch) {
       return res.status(404).json({ success: false, error: 'Target dispatch not found for the requested week.' });
