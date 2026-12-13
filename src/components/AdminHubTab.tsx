@@ -65,7 +65,7 @@ interface AdminHubTabProps {
   picks: Record<string, PlayerPickData>;
   dispatches?: WeeklyDispatch[];
   currentWeek?: number;
-  onPublishDispatch?: (dispatch: WeeklyDispatch) => Promise<void> | void;
+  onPublishDispatch?: (dispatch: WeeklyDispatch, skipServerPublish?: boolean) => Promise<void> | void;
   onDeleteDispatch?: (dispatchId: string) => Promise<void> | void;
   onUpdatePlayerContact: (id: string, email: string, phone?: string, location?: string, isActive?: boolean, role?: 'admin' | 'player') => void;
   onAddContender?: (name: string, email: string, phone?: string, role?: 'admin' | 'player') => Promise<{ success: boolean; error?: string }> | void;
@@ -357,13 +357,6 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
       if (res.user?.email) {
         setGmailUserEmail(res.user.email);
       }
-      if (res.token) {
-        fetch('/api/auth/google-token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ token: res.token })
-        }).catch(() => {});
-      }
       setDispatchActionSuccess('Connected to Google Account for live dispatch delivery!');
       setSafeTimeout(() => setDispatchActionSuccess(null), 3500);
     } catch (err: any) {
@@ -385,16 +378,29 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
     }
   };
 
-  const currentSlotDispatch = useMemo(() => {
-    const matching = (dispatches || []).filter(d => {
-      const isCorrectSlot = d.type === activeSlot || d.id === `dispatch-${activeSlot}` || d.id?.startsWith(`dispatch-${activeSlot}-`);
-      const isNotFuture = (d.week || 0) <= (currentWeek || 3);
-      return isCorrectSlot && isNotFuture;
-    });
-    if (matching.length === 0) return null;
-    matching.sort((a, b) => (b.week || 0) - (a.week || 0));
-    return matching[0];
-  }, [dispatches, activeSlot, currentWeek]);
+  const findAdminSlotDispatch = React.useCallback(
+    (slot: 'friday' | 'sunday' | 'tuesday'): WeeklyDispatch | null => {
+      const targetWk = currentWeek || 3;
+      const matching = (dispatches || []).filter(d => {
+        const isCorrectSlot = d.type === slot || d.id === `dispatch-${slot}` || d.id?.startsWith(`dispatch-${slot}-`);
+        if (!isCorrectSlot) return false;
+        const wk = d.week || d.weekNumber || 0;
+        if (slot === 'tuesday') {
+          return wk === targetWk || wk === Math.max(1, targetWk - 1);
+        }
+        return wk === targetWk;
+      });
+      if (matching.length === 0) return null;
+      matching.sort((a, b) => (b.week || b.weekNumber || 0) - (a.week || a.weekNumber || 0));
+      return matching[0];
+    },
+    [dispatches, currentWeek]
+  );
+
+  const currentSlotDispatch = useMemo(
+    () => findAdminSlotDispatch(activeSlot),
+    [findAdminSlotDispatch, activeSlot]
+  );
 
   const handleTriggerTuesdayPipeline = async () => {
     if (!window.confirm(`⚡ TUESDAY MASTER PIPELINE (FREEZE, DISPATCH & ROLLOVER):\n\nAre you sure you want to execute the complete atomic Tuesday cycle for Week ${currentWeek}?\n\n1. Ingest official final scores & verify MNF tiebreaker\n2. Crown weekly winner & freeze scores to Historical Vault\n3. Generate & stage Tuesday Crown Dispatch to Gmail\n4. Archive submitted pick sheets to disk\n5. Advance schedule to Week ${currentWeek + 1} & query ESPN spreads\n6. Reset pick sheets and spreadsheet to pristine clean slates\n7. Populate Elvis with Vegas favorites for the new games`)) {
@@ -414,9 +420,7 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
       const data = await res.json();
       if (data.dispatch) {
         if (onPublishDispatch) {
-          await onPublishDispatch(data.dispatch);
-        } else {
-          await publishDispatchGlobally(data.dispatch);
+          await onPublishDispatch(data.dispatch, true);
         }
       }
       if (onAdvanceWeekSafely) {
@@ -453,9 +457,7 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
       const data = await res.json();
       const generated = data.dispatch;
       if (onPublishDispatch) {
-        await onPublishDispatch(generated);
-      } else {
-        await publishDispatchGlobally(generated);
+        await onPublishDispatch(generated, true);
       }
       setDispatchActionSuccess(`✨ Generated & published ${generated.title}!`);
       setSafeTimeout(() => setDispatchActionSuccess(null), 4000);
@@ -470,13 +472,17 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
   const handleShuffleVibrantDispatch = async () => {
     setIsGeneratingDispatch(true);
     setDispatchActionError(null);
+    const allFinalNow = games.length > 0 && games.every(g => g.status === 'final' || g.status === 'canceled' || g.status === 'postponed');
+    const targetShuffleWeek = activeSlot === 'tuesday'
+      ? (currentSlotDispatch?.week || currentSlotDispatch?.weekNumber || (allFinalNow ? currentWeek : Math.max(1, (currentWeek || 2) - 1)))
+      : currentWeek;
     try {
       const res = await fetch('/api/admin/generate-dispatch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           type: activeSlot,
-          weekNumber: currentWeek,
+          weekNumber: targetShuffleWeek,
           shuffle: true,
           seed: Date.now()
         })
@@ -485,9 +491,7 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
       const data = await res.json();
       const generated = data.dispatch;
       if (onPublishDispatch) {
-        await onPublishDispatch(generated);
-      } else {
-        await publishDispatchGlobally(generated);
+        await onPublishDispatch(generated, true);
       }
       setDispatchActionSuccess(`🎲 Successfully shuffled & rewritten ${activeSlot === 'friday' ? 'Friday Wire' : activeSlot === 'sunday' ? 'Sunday Recap' : 'Tuesday Crown'} with fresh Gemini AI commentary!`);
       setSafeTimeout(() => setDispatchActionSuccess(null), 5000);
@@ -512,9 +516,7 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
       const data = await res.json();
       if (data.dispatch) {
         if (onPublishDispatch) {
-          await onPublishDispatch(data.dispatch);
-        } else {
-          await publishDispatchGlobally(data.dispatch);
+          await onPublishDispatch(data.dispatch, true);
         }
       }
       const draftMsg = data.gmailDraftResult?.success 
@@ -539,7 +541,7 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
       const dataUrl = uploadEv.target?.result as string;
       const slotLabel = activeSlot === 'friday' ? 'Friday Night Wire' : activeSlot === 'sunday' ? 'Sunday Night Recap' : 'Tuesday Final';
       const newDispatch: WeeklyDispatch = {
-        id: `dispatch-${activeSlot}`,
+        id: `dispatch-${activeSlot}-week-${currentWeek}`,
         type: activeSlot,
         week: currentWeek,
         weekNumber: currentWeek,
@@ -622,13 +624,46 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
       if (!token) {
         const authRes = await signInWithGoogle();
         token = authRes.token;
-        if (token) {
-          fetch('/api/auth/google-token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ token })
-          }).catch(() => {});
+      }
+
+      const targetWeek = d.week || d.weekNumber || currentWeek;
+      let srvRes = await fetch('/api/admin/draft-dispatch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dispatchId: d.id, week: targetWeek, type: d.type, token })
+      });
+
+      if (srvRes.status === 401) {
+        const freshAuth = await signInWithGoogle(true);
+        token = freshAuth.token;
+        srvRes = await fetch('/api/admin/draft-dispatch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dispatchId: d.id, week: targetWeek, type: d.type, token })
+        });
+      }
+
+      if (srvRes.status === 429) {
+        setDispatchActionSuccess('⏳ Draft is already being staged into Gmail...');
+        setSafeTimeout(() => setDispatchActionSuccess(null), 4000);
+        return;
+      }
+
+      if (srvRes.ok) {
+        const srvData = await srvRes.json();
+        const savedDispatch: WeeklyDispatch = srvData.dispatch || {
+          ...d,
+          status: 'drafted',
+          draftId: srvData.draftId,
+          draftUrl: srvData.draftUrl
+        };
+        if (onPublishDispatch) {
+          await onPublishDispatch(savedDispatch, true);
         }
+        const activeCount = players.filter(p => p.isActive !== false && !p.isElvis).length;
+        setDispatchActionSuccess(`✉️ Successfully created draft in Gmail (${activeCount} contenders on BCC)!`);
+        setSafeTimeout(() => setDispatchActionSuccess(null), 5000);
+        return;
       }
 
       const activeEmails = players.filter(p => p.isActive !== false && !p.isElvis).map(p => p.email);
@@ -1971,8 +2006,7 @@ export const AdminHubTab: React.FC<AdminHubTabProps> = memo(({
             </div>
             <div className={`grid grid-cols-1 ${activeDispatchSlots.length === 1 ? 'md:grid-cols-1' : activeDispatchSlots.length === 2 ? 'md:grid-cols-2' : 'md:grid-cols-3'} gap-3`}>
               {activeDispatchSlots.map(s => {
-                const matching = (dispatches || []).filter(d => d.type === s.id || d.id === `dispatch-${s.id}` || d.id?.startsWith(`dispatch-${s.id}-`));
-                const slotDispatch = matching.sort((a, b) => (b.week || 0) - (a.week || 0))[0] || null;
+                const slotDispatch = findAdminSlotDispatch(s.id);
                 const hasDispatch = !!slotDispatch;
                 const isSelected = activeSlot === s.id;
 

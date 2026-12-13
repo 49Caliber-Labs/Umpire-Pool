@@ -1418,7 +1418,7 @@ export async function buildVibrantWeeklyDispatch(
   };
 
   return {
-    id: `dispatch-${type}`,
+    id: `dispatch-${type}-week-${dispatchWeek}`,
     type,
     week: dispatchWeek,
     weekNumber: dispatchWeek,

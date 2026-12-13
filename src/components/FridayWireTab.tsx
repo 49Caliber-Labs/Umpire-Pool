@@ -31,7 +31,7 @@ interface FridayWireTabProps {
   activePlayer?: Player | null;
   seasonHistory?: SeasonHistory;
   onNavigateToAdmin?: () => void;
-  onPublishDispatch?: (dispatch: WeeklyDispatch) => Promise<void> | void;
+  onPublishDispatch?: (dispatch: WeeklyDispatch, skipServerPublish?: boolean) => Promise<void> | void;
   poolConfig?: PoolSetupConfig;
 }
 
@@ -199,43 +199,56 @@ export const FridayWireTab: React.FC<FridayWireTabProps> = memo(({
   const { setSafeTimeout } = useSafeTimeout();
   const cadence = poolConfig.dispatchCadence || 1;
 
-  // Sequenced Slots: 'friday' | 'sunday' | 'tuesday'
-  // Auto-chaser: Intelligently flags the latest active dispatch as the default view on refresh/load
-  const [activeSlot, setActiveSlot] = useState<'friday' | 'sunday' | 'tuesday'>(() => {
-    try {
-      if (cadence === 1) return 'tuesday';
-      const now = new Date();
-      const pstDay = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short' }).format(now);
-      if (pstDay === 'Tue' || pstDay === 'Wed' || pstDay === 'Thu') return 'tuesday';
-      if (pstDay === 'Fri' || pstDay === 'Sat') return cadence === 2 ? 'sunday' : 'friday';
-      return 'sunday';
-    } catch (e) {
-      return 'tuesday';
-    }
-  });
+  // Strict cycle-scoped lookup for each slot:
+  // - Friday & Sunday strictly belong to the active week so old weeks never bleed forward
+  // - Tuesday belongs to the active week (if already finalized) or the just-completed previous week
+  const findCycleDispatchForSlot = React.useCallback(
+    (slot: 'friday' | 'sunday' | 'tuesday'): WeeklyDispatch | null => {
+      const matching = dispatches.filter(d => {
+        const isCorrectSlot = d.type === slot || d.id === `dispatch-${slot}` || d.id?.startsWith(`dispatch-${slot}-`);
+        if (!isCorrectSlot) return false;
+        const wk = d.week || d.weekNumber || 0;
+        if (slot === 'tuesday') {
+          return wk === currentWeek || wk === Math.max(1, currentWeek - 1);
+        }
+        return wk === currentWeek;
+      });
+      if (matching.length === 0) return null;
+      matching.sort((a, b) => (b.week || b.weekNumber || 0) - (a.week || a.weekNumber || 0));
+      return matching[0];
+    },
+    [dispatches, currentWeek]
+  );
 
-  // Chaser hook: Sets the newest cycle dispatch as default display whenever dispatches load or update
+  const hasCurrentWeekTuesday = useMemo(
+    () => dispatches.some(d => d.type === 'tuesday' && (d.week || d.weekNumber) === currentWeek),
+    [dispatches, currentWeek]
+  );
+  const hasCurrentWeekSunday = useMemo(
+    () => dispatches.some(d => d.type === 'sunday' && (d.week || d.weekNumber) === currentWeek),
+    [dispatches, currentWeek]
+  );
+  const hasCurrentWeekFriday = useMemo(
+    () => dispatches.some(d => d.type === 'friday' && (d.week || d.weekNumber) === currentWeek),
+    [dispatches, currentWeek]
+  );
+
+  const recommendedAutoSlot: 'friday' | 'sunday' | 'tuesday' =
+    cadence === 1
+      ? 'tuesday'
+      : hasCurrentWeekTuesday
+        ? 'tuesday'
+        : hasCurrentWeekSunday
+          ? 'sunday'
+          : (cadence === 3 && hasCurrentWeekFriday)
+            ? 'friday'
+            : 'tuesday';
+
+  const [activeSlot, setActiveSlot] = useState<'friday' | 'sunday' | 'tuesday'>(recommendedAutoSlot);
+
   useEffect(() => {
-    try {
-      if (cadence === 1) {
-        setActiveSlot('tuesday');
-        return;
-      }
-      const pulse = evaluateLeaguePulse(games);
-      if (pulse.phase === 'PRE_WEEK') {
-        setActiveSlot('tuesday');
-        return;
-      }
-      const pstDay = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short' }).format(new Date());
-      if (pstDay === 'Tue' || pstDay === 'Wed' || pstDay === 'Thu') {
-        setActiveSlot('tuesday');
-      } else if (pstDay === 'Fri' || pstDay === 'Sat') {
-        setActiveSlot(cadence === 2 ? 'sunday' : 'friday');
-      } else {
-        setActiveSlot('sunday');
-      }
-    } catch (e) {}
-  }, [dispatches, games, cadence]);
+    setActiveSlot(recommendedAutoSlot);
+  }, [currentWeek, recommendedAutoSlot]);
   
   // Gmail Drafting State
   const [isDrafting, setIsDrafting] = useState<boolean>(false);
@@ -277,7 +290,7 @@ export const FridayWireTab: React.FC<FridayWireTabProps> = memo(({
         id: 'tuesday' as const,
         label: 'Tuesday Final',
         tag: 'Slot 3',
-        schedule: 'Tue 7:30 AM',
+        schedule: 'Midnight PT after last game',
         desc: 'MNF climax, weekly crown & locked standings'
       }
     ];
@@ -287,16 +300,10 @@ export const FridayWireTab: React.FC<FridayWireTabProps> = memo(({
   }, [cadence]);
 
   // Find the dispatch for current slot
-  const currentSlotDispatch = useMemo(() => {
-    const matching = dispatches.filter(d => {
-      const isCorrectSlot = d.type === activeSlot || d.id === `dispatch-${activeSlot}` || d.id?.startsWith(`dispatch-${activeSlot}-`);
-      const isNotFuture = (d.week || 0) <= currentWeek;
-      return isCorrectSlot && isNotFuture;
-    });
-    if (matching.length === 0) return null;
-    matching.sort((a, b) => (b.week || 0) - (a.week || 0));
-    return matching[0];
-  }, [dispatches, activeSlot, currentWeek]);
+  const currentSlotDispatch = useMemo(
+    () => findCycleDispatchForSlot(activeSlot),
+    [findCycleDispatchForSlot, activeSlot]
+  );
 
   // Dynamically synchronize the Official Standings Ledger in the dispatch with live seasonHistory
   // so any audited score corrections are always 100% accurate
@@ -395,28 +402,45 @@ export const FridayWireTab: React.FC<FridayWireTabProps> = memo(({
       if (!token) {
         const authRes = await signInWithGoogle();
         token = authRes.token;
-        if (token) {
-          fetch('/api/auth/google-token', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ token })
-          }).catch(() => {});
-        }
       }
 
-      // 1. Try server-side API drafting first for durable synchronization
-      const res = await fetch('/api/admin/draft-dispatch', {
+      const targetWeek = d.week || d.weekNumber || currentWeek;
+
+      // 1. Try server-side API drafting first for durable synchronization (strictly single-dispatch)
+      let res = await fetch('/api/admin/draft-dispatch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dispatchId: d.id, token })
+        body: JSON.stringify({ dispatchId: d.id, week: targetWeek, type: d.type, token })
       });
+
+      // If cached Google token expired (401 from Google API), re-authenticate once and retry
+      if (res.status === 401) {
+        const freshAuth = await signInWithGoogle(true);
+        token = freshAuth.token;
+        res = await fetch('/api/admin/draft-dispatch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dispatchId: d.id, week: targetWeek, type: d.type, token })
+        });
+      }
+
+      if (res.status === 429) {
+        setDraftSuccess('⏳ Draft is already being staged into Gmail...');
+        setSafeTimeout(() => setDraftSuccess(null), 4000);
+        return;
+      }
 
       if (res.ok) {
         const data = await res.json();
-        d.status = 'drafted';
-        d.draftId = data.draftId;
-        d.draftUrl = data.draftUrl;
-        await publishDispatchGlobally(d);
+        const updatedDispatch: WeeklyDispatch = data.dispatch || {
+          ...d,
+          status: 'drafted',
+          draftId: data.draftId,
+          draftUrl: data.draftUrl
+        };
+        if (onPublishDispatch) {
+          await onPublishDispatch(updatedDispatch, true);
+        }
         setDraftSuccess(`✓ Successfully placed in Gmail Drafts (${poolConfig.adminEmail})!`);
         setSafeTimeout(() => setDraftSuccess(null), 5000);
         return;
@@ -461,13 +485,17 @@ export const FridayWireTab: React.FC<FridayWireTabProps> = memo(({
   const handleRewriteDispatch = async () => {
     setIsRewriting(true);
     setRewriteNotice(null);
+    const pulse = evaluateLeaguePulse(games);
+    const targetRewriteWeek = activeSlot === 'tuesday'
+      ? (currentSlotDispatch?.week || currentSlotDispatch?.weekNumber || (pulse.allGamesFinal ? currentWeek : Math.max(1, currentWeek - 1)))
+      : currentWeek;
     try {
       const res = await fetch('/api/admin/clock-test-dispatch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           type: activeSlot,
-          weekNumber: currentWeek,
+          weekNumber: targetRewriteWeek,
           shuffle: true,
           seed: Date.now()
         })
@@ -476,9 +504,7 @@ export const FridayWireTab: React.FC<FridayWireTabProps> = memo(({
       const data = await res.json();
       if (data.dispatch) {
         if (onPublishDispatch) {
-          await onPublishDispatch(data.dispatch);
-        } else {
-          await publishDispatchGlobally(data.dispatch);
+          await onPublishDispatch(data.dispatch, true);
         }
         setRewriteNotice(`✨ Dispatch rewritten! Fresh AI Crew Chief commentary & live scores updated for ${activeSlot === 'friday' ? 'Friday Wire' : activeSlot === 'sunday' ? 'Sunday Recap' : 'Tuesday Crown'}.`);
         setSafeTimeout(() => setRewriteNotice(null), 6000);
@@ -538,8 +564,7 @@ export const FridayWireTab: React.FC<FridayWireTabProps> = memo(({
         </div>
         <div className={`grid grid-cols-1 ${slots.length === 1 ? 'md:grid-cols-1' : slots.length === 2 ? 'md:grid-cols-2' : 'md:grid-cols-3'} gap-2 mt-1`}>
           {slots.map(s => {
-            const matching = dispatches.filter(d => d.type === s.id || d.id === `dispatch-${s.id}` || d.id?.startsWith(`dispatch-${s.id}-`));
-            const slotDispatch = matching.sort((a, b) => (b.week || 0) - (a.week || 0))[0] || null;
+            const slotDispatch = findCycleDispatchForSlot(s.id);
             const hasDispatch = !!slotDispatch;
             const hasPodcast = !!slotDispatch?.podcastUrl;
             const isSelected = activeSlot === s.id;

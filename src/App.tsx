@@ -41,6 +41,7 @@ import {
   updateSeasonHistoryGlobally,
   repairRosterGlobally,
   syncScoresWithServer,
+  pulseMasterClock,
   advanceWeekSafely,
   removeDispatchGlobally
 } from './services/poolSyncService';
@@ -661,30 +662,70 @@ export default function App() {
     };
   }, []);
 
-  // Hydrate on mount, when browser tab gains focus, and on visibility change
+  // Trigger server Master Clock evaluation & apply fresh state if dispatches or rollover executed
+  const triggerServerClockPulse = useCallback(async () => {
+    const pulseRes = await pulseMasterClock();
+    if (!pulseRes.success || pulseRes.skippedRecent) return;
+    if (Array.isArray(pulseRes.games) && pulseRes.games.length > 0) {
+      setGames(normalizeGames(pulseRes.games));
+    }
+    if (Array.isArray(pulseRes.dispatches) && pulseRes.dispatches.length > 0) {
+      const cleanDispatches = pulseRes.dispatches.filter((d: any) => d && d.id && d.id !== 'dispatch-2012-classic');
+      if (cleanDispatches.length > 0) {
+        setDispatches(prev => {
+          const prevMax = Math.max(0, ...prev.map(d => d.week || d.weekNumber || 0));
+          const cloudMax = Math.max(0, ...cleanDispatches.map((d: any) => d.week || d.weekNumber || 0));
+          return cloudMax < prevMax ? prev : cleanDispatches;
+        });
+      }
+    }
+    if (pulseRes.seasonHistory && pulseRes.seasonHistory.records) {
+      setSeasonHistory(pulseRes.seasonHistory);
+    }
+    if (pulseRes.picks && Object.keys(pulseRes.picks).length > 0) {
+      setAllPicks(normalizeAllPicks(pulseRes.picks, playersRef.current || INITIAL_PLAYERS, pulseRes.games || gamesRef.current));
+    }
+  }, []);
+
+  // Hydrate on mount, when browser tab gains focus, on visibility change, and on 60s visible heartbeat
   useEffect(() => {
-    syncWithGlobalServer(true);
+    syncWithGlobalServer(true).then(() => {
+      triggerServerClockPulse().catch(() => {});
+    });
     trySilentGoogleAuth().catch(() => {});
 
     const handleFocus = () => {
       syncWithGlobalServer(false);
-      trySilentGoogleAuth().catch(() => {});
+      triggerServerClockPulse().catch(() => {});
     };
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
         syncWithGlobalServer(false);
-        trySilentGoogleAuth().catch(() => {});
+        triggerServerClockPulse().catch(() => {});
       }
     };
+
+    const pulseInterval = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        triggerServerClockPulse().catch(() => {});
+      }
+    }, 60000);
 
     window.addEventListener('focus', handleFocus);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
+      clearInterval(pulseInterval);
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [syncWithGlobalServer]);
+  }, [syncWithGlobalServer, triggerServerClockPulse]);
+
+  useEffect(() => {
+    if (currentTab === 'wire') {
+      triggerServerClockPulse().catch(() => {});
+    }
+  }, [currentTab, triggerServerClockPulse]);
 
   const liveGamesCount = useMemo(() => {
     return games.filter(g => g.status === 'in_progress').length;
@@ -823,9 +864,13 @@ export default function App() {
   }, [handleSavePicks]);
 
   // Publish a dispatch globally to all users on the wire
-  const handlePublishDispatch = useCallback(async (dispatch: WeeklyDispatch) => {
+  const handlePublishDispatch = useCallback(async (dispatch: WeeklyDispatch, skipServerPublish = false) => {
     setDispatches(prev => {
-      const idx = prev.findIndex(d => d.id === dispatch.id);
+      const targetWk = dispatch.week || dispatch.weekNumber;
+      const idx = prev.findIndex(d =>
+        d.id === dispatch.id ||
+        (targetWk && d.type === dispatch.type && (d.week || d.weekNumber) === targetWk)
+      );
       if (idx >= 0) {
         const copy = [...prev];
         copy[idx] = dispatch;
@@ -833,7 +878,9 @@ export default function App() {
       }
       return [dispatch, ...prev];
     });
-    await publishDispatchGlobally(dispatch);
+    if (!skipServerPublish) {
+      await publishDispatchGlobally(dispatch);
+    }
   }, []);
 
   // Admin updating official game winner & scores
@@ -877,6 +924,15 @@ export default function App() {
       if (serverRes.success && serverRes.games && serverRes.games.length > 0) {
         setGames(serverRes.games);
         broadcastGames(serverRes.games);
+        if (Array.isArray(serverRes.dispatches) && serverRes.dispatches.length > 0) {
+          const cleanDispatches = serverRes.dispatches.filter((d: any) => d && d.id && d.id !== 'dispatch-2012-classic');
+          if (cleanDispatches.length > 0) {
+            setDispatches(cleanDispatches);
+          }
+        }
+        if (serverRes.seasonHistory && serverRes.seasonHistory.records) {
+          setSeasonHistory(serverRes.seasonHistory);
+        }
         setLastScoreSyncTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
         return;
       }

@@ -423,6 +423,9 @@ export async function sendAndPublishDispatch(
 export async function syncScoresWithServer(): Promise<{
   success: boolean;
   games?: Game[];
+  dispatches?: WeeklyDispatch[];
+  picks?: Record<string, PlayerPickData>;
+  seasonHistory?: SeasonHistory;
   changedCount?: number;
   message?: string;
 }> {
@@ -435,6 +438,31 @@ export async function syncScoresWithServer(): Promise<{
     return await res.json();
   } catch (err) {
     console.warn('[SyncService] Server score sync failed:', err);
+    return { success: false };
+  }
+}
+
+/**
+ * Request-driven Master Clock pulse so Cloud Run scale-to-zero / idle CPU throttling
+ * never stalls scheduled dispatches or midnight week rollover.
+ */
+export async function pulseMasterClock(): Promise<{
+  success: boolean;
+  skippedRecent?: boolean;
+  games?: Game[];
+  dispatches?: WeeklyDispatch[];
+  seasonHistory?: SeasonHistory;
+  picks?: Record<string, PlayerPickData>;
+  lastUpdated?: string;
+}> {
+  try {
+    const res = await fetch('/api/clock/pulse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' }
+    });
+    if (!res.ok) return { success: false };
+    return await res.json();
+  } catch {
     return { success: false };
   }
 }
