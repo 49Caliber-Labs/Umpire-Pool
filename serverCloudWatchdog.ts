@@ -238,7 +238,7 @@ export async function guardedServerCloudWrite<T>(
     return { success: true, result };
   } catch (err: any) {
     rollbackReservedCloudWrite(reservedStamps, writeCount);
-    console.error(`[ServerWatchdog] Cloud write failed on "${target}":`, err?.message || err);
+    console.error('[ServerWatchdog] Cloud write failed on "%s":', target, err?.message || err);
     return { success: false, error: err?.message || String(err) };
   }
 }

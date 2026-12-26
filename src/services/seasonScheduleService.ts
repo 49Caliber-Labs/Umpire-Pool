@@ -553,7 +553,11 @@ export async function verifyLiveScheduleAndDetectDrift(
     }
 
     // 2. Sync stored SeasonScheduleWeek if within stored schedule
-    const storedWeek = sched?.weeks?.[boardWeek];
+    const safeWeekKey = Number.isInteger(boardWeek) && boardWeek >= 1 && boardWeek <= 25 ? String(boardWeek) : null;
+    const storedWeek =
+      safeWeekKey && sched?.weeks && Object.prototype.hasOwnProperty.call(sched.weeks, safeWeekKey)
+        ? sched.weeks[Number(safeWeekKey)]
+        : undefined;
     if (sched && storedWeek) {
       let scheduleDirty = false;
       const detectedAtIso = new Date().toISOString();

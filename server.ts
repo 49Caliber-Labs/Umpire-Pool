@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import rateLimit from 'express-rate-limit';
 import path from 'path';
 import fs from 'fs';
 import { GoogleGenAI } from "@google/genai";
@@ -65,8 +66,38 @@ function getDynamicRolloverDeadlineMs(games: Game[], activeWeek: number): number
   return sched?.weeks?.[activeWeek]?.rolloverDeadlineMs ?? null;
 }
 
+function isSafeObjectKey(key: unknown): key is string {
+  return (
+    typeof key === 'string' &&
+    key.length > 0 &&
+    key !== '__proto__' &&
+    key !== 'constructor' &&
+    key !== 'prototype'
+  );
+}
+
+function stripVegasFavsTag(value: string): string {
+  return value.replace(/\(Vegas Favs\)/gi, '').replace(/\s+/g, ' ').trim();
+}
+
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
+
+const apiRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+const spaRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 600,
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+app.use('/api', apiRateLimiter);
 
 let cachedGeminiClient: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI {
@@ -256,7 +287,7 @@ function sanitizePoolState(state: PoolStorageState): PoolStorageState {
     const isBot = p.id === 'elvis' || p.isElvis;
     const cleanName = isBot
       ? configuredBotName
-      : p.name.replace(/\s*\(Vegas Favs\)\s*/i, '').trim();
+      : stripVegasFavsTag(p.name);
     playerMap.set(cleanName.toLowerCase(), { ...p, name: cleanName, isElvis: isBot ? true : p.isElvis });
   });
 
@@ -303,7 +334,7 @@ function sanitizePoolState(state: PoolStorageState): PoolStorageState {
   for (const [key, val] of Object.entries(rawPicks)) {
     const isLegacyBotKey = key === 'Elvis' || key === 'Elvis Presley';
     const rawContenderName = isLegacyBotKey ? configuredBotName : key;
-    const contenderName = rawContenderName.replace(/\s*\(Vegas Favs\)\s*/i, '').trim();
+    const contenderName = stripVegasFavsTag(rawContenderName);
     const contenderLower = contenderName.toLowerCase();
 
     // Drop ghost or placeholder contenders that are not on the official roster
@@ -338,7 +369,7 @@ function sanitizePoolState(state: PoolStorageState): PoolStorageState {
         }
       }
     } else if (val) {
-      if (isVerbose) console.warn(`[Sanitize] Contender ${contenderName} has malformed picks object:`, val.picks);
+      if (isVerbose) console.warn('[Sanitize] Contender %s has malformed picks object:', contenderName, val.picks);
     }
 
     const pickCount = Object.keys(picksObj).length;
@@ -751,11 +782,7 @@ export async function createServerGmailDraft(
       `Content-Transfer-Encoding: 8bit\r\n\r\n` +
       bodyHtml;
 
-    const encodedMessage = Buffer.from(rawEmail)
-      .toString('base64')
-      .replace(/\+/g, '-')
-      .replace(/\//g, '_')
-      .replace(/=+$/, '');
+    const encodedMessage = Buffer.from(rawEmail).toString('base64url');
 
     const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/drafts', {
       method: 'POST',
@@ -1522,7 +1549,8 @@ async function executeMasterClockTickInternal(): Promise<void> {
         const favTeam = authoritativeBotSheet.picks?.[game.gameNumber] || resolveGameFavorite(game);
 
         registeredPlayers.forEach(player => {
-          if (!poolState.picks[player.name]) {
+          if (!isSafeObjectKey(player.name)) return;
+          if (!Object.prototype.hasOwnProperty.call(poolState.picks, player.name)) {
             poolState.picks[player.name] = {
               contenderName: player.name,
               picks: {},
@@ -1535,7 +1563,7 @@ async function executeMasterClockTickInternal(): Promise<void> {
           pRecord.week = activeWeek;
 
           // Check if game is missing a pick at T - 5m
-          if (!pRecord.picks[game.gameNumber]) {
+          if (!Object.prototype.hasOwnProperty.call(pRecord.picks, game.gameNumber) || !pRecord.picks[game.gameNumber]) {
             pRecord.picks[game.gameNumber] = favTeam;
             if (!pRecord.autoDefaultGames) pRecord.autoDefaultGames = [];
             if (!pRecord.autoDefaultGames.includes(game.gameNumber)) {
@@ -3263,7 +3291,7 @@ async function scrapePointSpreadsForWeek(weekNumber: number): Promise<Array<{
 
     return results;
   } catch (err: any) {
-    console.warn(`[Point Spreads] Notice: could not scrape point spreads for Week ${weekNumber}:`, err.message);
+    console.warn('[Point Spreads] Notice: could not scrape point spreads for Week %s:', weekNumber, err.message);
     return [];
   }
 }
@@ -4113,7 +4141,7 @@ async function startServer() {
   } else {
     const distPath = path.join(process.cwd(), 'dist');
     app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
+    app.get('*', spaRateLimiter, (_req, res) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
