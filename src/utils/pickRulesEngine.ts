@@ -116,15 +116,15 @@ export function resolveGameFavorite(
 ): string {
   // 1. Authoritative live spread check first: handles mid-week line flips and +/- signs accurately
   if (typeof game.spread === 'string' && game.spread.trim()) {
-    const rawSpread = game.spread.trim();
-    const signedMatch = rawSpread.match(/^(.+?)\s*([+-]?\d+(?:\.\d+)?)\s*$/);
-    if (signedMatch) {
-      const prefixRaw = signedMatch[1].trim();
-      const numToken = signedMatch[2].trim();
+    const spreadTokens = game.spread.trim().split(/\s+/);
+    const numToken = spreadTokens.length >= 2 ? spreadTokens[spreadTokens.length - 1] : '';
+    const isSignedNum = /^[+-]?\d+(?:\.\d+)?$/.test(numToken);
+    if (isSignedNum) {
+      const prefixRaw = spreadTokens.slice(0, -1).join(' ').trim();
       const lineVal = parseFloat(numToken);
       const prefixTeam =
         normalizeTeamPickForGame(game, prefixRaw) ||
-        normalizeTeamPickForGame(game, prefixRaw.split(/\s+/)[0] || '');
+        normalizeTeamPickForGame(game, spreadTokens[0] || '');
 
       if (prefixTeam && !isNaN(lineVal)) {
         if (lineVal < 0) {
@@ -143,9 +143,11 @@ export function resolveGameFavorite(
 
   // 3. Unsigned spread team prefix fallback
   if (typeof game.spread === 'string' && game.spread.trim()) {
-    const cleanedSpreadTeam = game.spread
-      .replace(/\s*[+-]?\d+(?:\.\d+)?\s*$/i, '')
-      .trim();
+    const fallbackTokens = game.spread.trim().split(/\s+/);
+    if (fallbackTokens.length > 1 && /^[+-]?\d+(?:\.\d+)?$/.test(fallbackTokens[fallbackTokens.length - 1])) {
+      fallbackTokens.pop();
+    }
+    const cleanedSpreadTeam = fallbackTokens.join(' ');
     const fromFullSpreadPrefix = normalizeTeamPickForGame(game, cleanedSpreadTeam);
     if (fromFullSpreadPrefix) return fromFullSpreadPrefix;
 
